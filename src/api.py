@@ -1,0 +1,98 @@
+from collections import deque
+from fastapi import FastAPI
+from pydantic import BaseModel
+import numpy as np
+
+# Reutilizamos el modelo y la lógica de decisión que armamos en el Sprint 1
+from src.strategy import load_trained_model, evaluate_pit_strategy
+
+app = FastAPI(title="F1 Predictive Race Engineer API", version="2.0")
+
+# Cargamos el modelo XGBoost una sola vez al iniciar el servidor (para latencia < 5ms)
+model = load_trained_model()
+
+# --- Esquema de datos que va a enviar Crew Chief cada vez que cruzás la meta ---
+class LapTelemetry(BaseModel):
+    lap_number: int
+    total_laps: int
+    lap_time_seconds: float
+    compound: str          # 'SOFT', 'MEDIUM', 'HARD'
+    tyre_life: int
+    stint: int
+    track_temp: float
+    air_temp: float
+    fuel_remaining_kg: float | None = None
+
+# --- Memoria en vivo de la sesión actual ---
+class RaceSessionState:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.current_stint = 1
+        self.corrected_lap_times = []           # Historial para calcular el ritmo base real del piloto
+        self.stint_deltas = deque(maxlen=4)     # Últimos 4 deltas del stint actual para rolling mean y slope
+
+session_state = RaceSessionState()
+
+@app.post("/reset")
+def reset_session():
+    """Reinicia la memoria cuando empezás una carrera nueva o cambiás de circuito."""
+    session_state.reset()
+    return {"status": "ok", "message": "Memoria de sesión reiniciada"}
+
+@app.post("/lap")
+def process_lap(data: LapTelemetry):
+    """Recibe una vuelta completada desde el simulador y devuelve la recomendación de boxes."""
+    # 1. Si entraste a boxes (cambió el número de stint), limpiamos el historial del stint anterior
+    if data.stint != session_state.current_stint:
+        session_state.current_stint = data.stint
+        session_state.stint_deltas.clear()
+
+    # 2. Estimar combustible si el simulador no lo manda explícito y corregir tiempo de vuelta
+    race_progress = data.lap_number / data.total_laps
+    fuel_kg = data.fuel_remaining_kg if data.fuel_remaining_kg is not None else 110.0 * max(0.0, 1.0 - race_progress)
+    fuel_burned = max(0.0, 110.0 - fuel_kg)
+    fuel_corrected_time = data.lap_time_seconds + (fuel_burned * 0.033)
+
+    # 3. Actualizar el ritmo base del piloto en esta pista (Percentil 10 de vueltas válidas)
+    # Descartamos la vuelta 1 (largada desde parado) para no ensuciar el ritmo base
+    if data.lap_number > 1:
+        session_state.corrected_lap_times.append(fuel_corrected_time)
+
+    if len(session_state.corrected_lap_times) > 0:
+        base_pace = float(np.percentile(session_state.corrected_lap_times, 10))
+    else:
+        base_pace = fuel_corrected_time
+
+    # 4. Calcular Delta actual, Rolling3LapDelta y pendiente del stint en vivo
+    current_delta = fuel_corrected_time - base_pace
+    session_state.stint_deltas.append(current_delta)
+
+    recent_deltas = list(session_state.stint_deltas)
+    rolling_3lap_delta = float(np.mean(recent_deltas[-3:]))
+    
+    if len(recent_deltas) >= 3:
+        stint_slope = float(recent_deltas[-1] - recent_deltas[-3])
+    else:
+        stint_slope = 0.0
+
+    # 5. Consultar al motor XGBoost + Estrategia
+    decision_report = evaluate_pit_strategy(
+        model=model,
+        current_lap=data.lap_number,
+        total_laps=data.total_laps,
+        compound=data.compound,
+        tyre_life=data.tyre_life,
+        stint=data.stint,
+        track_temp=data.track_temp,
+        air_temp=data.air_temp,
+        rolling_3lap_delta=rolling_3lap_delta,
+        stint_slope=stint_slope
+    )
+
+    return {
+        "base_pace_seconds": round(base_pace, 3),
+        "current_delta": round(current_delta, 3),
+        "strategy": decision_report
+    }
