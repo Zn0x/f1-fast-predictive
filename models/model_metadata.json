@@ -1,0 +1,20 @@
+{
+  "features": [
+    "CompoundHardness",
+    "TyreLife",
+    "TyreLifeSquared",
+    "Stint",
+    "FuelRemainingKg",
+    "RaceProgress",
+    "TrackTemp",
+    "AirTemp",
+    "ThermalStress",
+    "PrevLapDelta",
+    "DeltaTrend"
+  ],
+  "target": "DeltaToBasePace",
+  "test_gp": "Monza",
+  "mae_seconds": 0.3213,
+  "rmse_seconds": 0.4576,
+  "r2": 0.5459
+}
