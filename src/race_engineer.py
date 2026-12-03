@@ -1,6 +1,7 @@
 import ctypes
 import mmap
 import queue
+import struct
 import threading
 import time
 import psutil
@@ -85,8 +86,10 @@ def is_sim_still_running(target_exe: str) -> bool:
 
 # --- 4. ESTRUCTURAS Y LECTOR DE LE MANS ULTIMATE ---
 LMU_MEM = "LMU_Data"
+LMU_MEM_SIZE = 262144
 VEHICLES_OFFSET = 2192
 VEHICLE_SIZE = 588
+FUEL_OFFSET = 128992  # double (8 bytes) con litros reales en tanque
 
 
 class rF2Vec3(ctypes.Structure):
@@ -158,6 +161,14 @@ def get_lmu_player(raw: bytes):
     return None
 
 
+def get_lmu_fuel(raw: bytes) -> float:
+    if FUEL_OFFSET + 8 <= len(raw):
+        val = struct.unpack_from("<d", raw, FUEL_OFFSET)[0]
+        if 0.0 <= val <= 200.0:
+            return round(val, 3)
+    return 0.0
+
+
 def run_lmu_session():
     speak("Le Mans Ultimate detectado. Esperando que cargues pista...")
     mm = None
@@ -165,9 +176,9 @@ def run_lmu_session():
     # Esperar a que LMU cree e inicialice LMU_Data en RAM
     while is_sim_still_running("Le Mans Ultimate.exe"):
         try:
-            mm = mmap.mmap(-1, 65536, tagname=LMU_MEM, access=mmap.ACCESS_READ)
+            mm = mmap.mmap(-1, LMU_MEM_SIZE, tagname=LMU_MEM, access=mmap.ACCESS_READ)
             mm.seek(0)
-            raw = mm.read(65536)
+            raw = mm.read(LMU_MEM_SIZE)
             if get_lmu_player(raw) is not None:
                 break
             mm.close()
@@ -182,50 +193,88 @@ def run_lmu_session():
 
     requests.post(f"{API_URL}/reset")
     mm.seek(0)
-    raw = mm.read(65536)
+    raw = mm.read(LMU_MEM_SIZE)
     player = get_lmu_player(raw)
 
-    driver = player.mDriverName.decode("utf-8", "ignore") if player else "Piloto"
-    car = player.mVehicleName.decode("utf-8", "ignore") if player else "Auto"
+    driver = player.mDriverName.decode("utf-8", "ignore").strip() if player else "Piloto"
+    current_car = player.mVehicleName.decode("utf-8", "ignore").strip() if player else ""
     last_completed_laps = player.mTotalLaps if player else 0
     current_stint = 1
     tyre_life = 0
-    estimated_fuel = 95.0
 
-    speak(f"Telemetría enlazada con {driver}. Ingeniero listo.")
-    print(f"[LMU] Auto: {car} | Vueltas base: {last_completed_laps}")
+    # Lectura inicial de combustible real
+    real_fuel = get_lmu_fuel(raw)
+    lap_start_fuel = real_fuel
+    fuel_consumptions: list[float] = []
+
+    # Variables para el cálculo automático de combustible tras 3 vueltas limpias
+    clean_lap_times: list[float] = []
+    fuel_plan_announced = False
+    target_race_minutes = 45
+
+    speak(f"Telemetría enlazada con {driver}. Tanque inicial {real_fuel:.1f} litros.")
+    print(f"[LMU] Auto: {current_car or 'Auto'} | Tanque inicial: {real_fuel:.2f}L | Vueltas base: {last_completed_laps}")
 
     try:
         while is_sim_still_running("Le Mans Ultimate.exe"):
             mm.seek(0)
-            raw = mm.read(65536)
+            raw = mm.read(LMU_MEM_SIZE)
             player = get_lmu_player(raw)
 
             if player is not None:
                 completed_laps = player.mTotalLaps
+                new_car = player.mVehicleName.decode("utf-8", "ignore").strip()
+                real_fuel = get_lmu_fuel(raw)
 
-                if completed_laps < last_completed_laps:
+                # Reinicio al empezar sesión nueva O al cambiar de auto en el menú
+                if completed_laps < last_completed_laps or (new_car and new_car != current_car):
                     requests.post(f"{API_URL}/reset")
                     last_completed_laps = completed_laps
                     current_stint = 1
                     tyre_life = 0
-                    estimated_fuel = 95.0
-                    speak("Nueva sesión iniciada. Telemetría reiniciada.")
+                    lap_start_fuel = real_fuel
+                    fuel_consumptions.clear()
+                    clean_lap_times.clear()
+                    fuel_plan_announced = False
 
-                if player.mInPits and tyre_life > 1:
+                    if new_car and new_car != current_car:
+                        current_car = new_car
+                        print(f"[LMU] Cambio de auto detectado -> {current_car} | Tanque: {real_fuel:.1f}L")
+                        speak(f"Auto cambiado a {current_car}. Tanque en {real_fuel:.1f} litros.")
+                    else:
+                        print(f"[LMU] Nueva sesión iniciada | Tanque: {real_fuel:.1f}L")
+                        speak(f"Nueva sesión iniciada. Tanque en {real_fuel:.1f} litros.")
+
+                # Detectar recarga real en boxes (si el combustible subió > 1.0L respecto al inicio de vuelta)
+                if real_fuel > lap_start_fuel + 1.0:
                     current_stint += 1
                     tyre_life = 0
-                    estimated_fuel = 95.0
-                    speak(f"Parada completada. Iniciando stint {current_stint}.")
+                    lap_start_fuel = real_fuel
+                    print(f"[LMU] Recarga detectada -> Stint {current_stint} | Tanque: {real_fuel:.1f}L")
+                    speak(f"Parada completada. Stint {current_stint}, tanque con {real_fuel:.1f} litros.")
 
+                # Nueva vuelta completada
                 if completed_laps > last_completed_laps and completed_laps > 0:
                     last_completed_laps = completed_laps
                     tyre_life += 1
                     lap_time = player.mLastLapTime
                     gap_ahead = player.mTimeBehindNext
 
+                    # Calcular consumo real de esta vuelta
+                    fuel_used_this_lap = round(lap_start_fuel - real_fuel, 3)
+                    lap_start_fuel = real_fuel
+
+                    # Registrar consumo válido (entre 0.2L y 15.0L para filtrar out-laps o combustible infinito)
+                    if 0.2 <= fuel_used_this_lap <= 15.0:
+                        fuel_consumptions.append(fuel_used_this_lap)
+
+                    avg_fuel_per_lap = (
+                        round(sum(fuel_consumptions) / len(fuel_consumptions), 3)
+                        if fuel_consumptions
+                        else 2.65
+                    )
+
                     if lap_time > 0:
-                        estimated_fuel = max(2.0, estimated_fuel - 2.65)
                         payload = {
                             "lap_number": completed_laps,
                             "total_laps": 50,
@@ -235,7 +284,7 @@ def run_lmu_session():
                             "stint": current_stint,
                             "track_temp": 25.0,
                             "air_temp": 20.0,
-                            "fuel_remaining_kg": round(estimated_fuel, 2),
+                            "fuel_remaining_kg": round(real_fuel, 2),
                         }
 
                         res = requests.post(f"{API_URL}/lap", json=payload).json()
@@ -243,18 +292,60 @@ def run_lmu_session():
                         decision = strat.get("Decision", "STAY OUT")
                         detail = strat.get("reason") or strat.get("message") or ""
 
+                        laps_left_on_fuel = int(real_fuel // avg_fuel_per_lap) if avg_fuel_per_lap > 0 else 0
+
                         print(
-                            f"[Vuelta {completed_laps}] {lap_time:.3f}s | Gap adelante: {gap_ahead:.2f}s | "
-                            f"Fuel: {estimated_fuel:.1f}L | {decision} -> {detail}"
+                            f"[Vuelta {completed_laps}] {lap_time:.3f}s | Gap: {gap_ahead:.2f}s | "
+                            f"Tanque: {real_fuel:.2f}L (-{fuel_used_this_lap:.2f}L, ~{laps_left_on_fuel}v rest.) | "
+                            f"{decision} -> {detail}"
                         )
 
-                        # Radio inteligente: solo canta undercut si realmente hay un auto adelante (entre 0.15s y 1.5s)
-                        if "BOX" in decision.upper() or "PIT WINDOW" in decision.upper():
+                        # Guardar vueltas limpias (descarta vueltas > 8% más lentas que la mejor)
+                        if not clean_lap_times or lap_time <= min(clean_lap_times) * 1.08:
+                            clean_lap_times.append(lap_time)
+
+                        # Al juntar 3 vueltas limpias, pedir y anunciar el plan de combustible con consumo REAL
+                        if len(clean_lap_times) >= 3 and not fuel_plan_announced:
+                            avg_pace = sum(clean_lap_times) / len(clean_lap_times)
+                            plan = requests.get(
+                                f"{API_URL}/fuel-plan",
+                                params={
+                                    "avg_lap_time": round(avg_pace, 3),
+                                    "fuel_per_lap": avg_fuel_per_lap,
+                                    "race_minutes": target_race_minutes,
+                                },
+                            ).json()
+
+                            if "error" not in plan:
+                                fuel_plan_announced = True
+                                q_fuel = plan["qualy_fuel_liters"]
+                                r_fuel = plan["race_fuel_push_liters"]
+                                r_laps = plan["safe_laps_with_margin"]
+                                stops = plan["pit_stops_push"]
+                                stops_txt = "sin paradas" if stops == 0 else f"con {stops} parada"
+
+                                print(
+                                    f"[Fuel Plan REAL] Consumo: {avg_fuel_per_lap:.2f}L/v | Ritmo: {avg_pace:.2f}s | "
+                                    f"Qualy: {q_fuel}L | Carrera ({target_race_minutes}m / {r_laps}v): {r_fuel}L ({stops_txt})"
+                                )
+                                speak(
+                                    f"Consumo real medido en {avg_fuel_per_lap:.2f} litros por vuelta. "
+                                    f"Para Qualy cargá {q_fuel} litros. Para carrera de {target_race_minutes} minutos "
+                                    f"necesitás {r_fuel} litros, {stops_txt}."
+                                )
+
+                        # Alerta crítica de combustible bajo (< 2 vueltas restantes)
+                        if 0 < laps_left_on_fuel <= 2 and real_fuel > 0.1:
+                            speak(f"Atención, combustible crítico: {real_fuel:.1f} litros, te quedan {laps_left_on_fuel} vueltas.")
+                        elif "BOX" in decision.upper() or "PIT WINDOW" in decision.upper():
                             speak(f"Vuelta {completed_laps}. Ventana de parada abierta. {detail}")
                         elif 0.15 <= gap_ahead <= 1.5 and tyre_life >= 4:
                             speak(f"Estás a {gap_ahead:.1f} segundos del rival. Ventana de undercut posible.")
-                        elif completed_laps % 3 == 0:
-                            speak(f"Vuelta {completed_laps}, tiempo {lap_time:.1f} segundos. Ritmo estable.")
+                        elif completed_laps % 3 == 0 and fuel_plan_announced:
+                            speak(
+                                f"Vuelta {completed_laps}, tiempo {lap_time:.1f} segundos. "
+                                f"Quedan {real_fuel:.1f} litros, autonomía para {laps_left_on_fuel} vueltas."
+                            )
 
             time.sleep(0.25)
 

@@ -1,3 +1,4 @@
+from src.fuelcalculator import calculate_fuel_strategy
 from collections import deque
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -34,6 +35,22 @@ class RaceSessionState:
         self.stint_deltas = deque(maxlen=4)     # Últimos 4 deltas del stint actual para rolling mean y slope
 
 session_state = RaceSessionState()
+
+@app.get("/fuel-plan")
+def get_fuel_plan(
+    avg_lap_time: float,
+    fuel_per_lap: float,
+    race_minutes: int = 45,
+    qualy_push_laps: int = 3,
+    tank_capacity: float = 100.0,
+):
+    return calculate_fuel_strategy(
+        avg_lap_time_sec=avg_lap_time,
+        fuel_per_lap_liters=fuel_per_lap,
+        race_minutes=race_minutes,
+        qualy_push_laps=qualy_push_laps,
+        tank_capacity_liters=tank_capacity,
+    )
 
 @app.post("/reset")
 def reset_session():
