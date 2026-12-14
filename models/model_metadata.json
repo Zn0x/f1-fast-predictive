@@ -1,20 +1,26 @@
 {
+  "model_version": "v2",
+  "model_file": "xgb_tyre_degradation_v2.json",
   "features": [
     "CompoundHardness",
     "TyreLife",
     "TyreLifeSquared",
+    "FutureTyreLife",
+    "FutureTyreLifeSquared",
     "Stint",
     "FuelRemainingKg",
     "RaceProgress",
     "TrackTemp",
     "AirTemp",
     "ThermalStress",
-    "PrevLapDelta",
-    "DeltaTrend"
+    "Rolling3LapDelta",
+    "StintDeltaSlope"
   ],
-  "target": "DeltaToBasePace",
+  "target": "TargetFutureDelta",
+  "val_gp": "Silverstone",
   "test_gp": "Monza",
-  "mae_seconds": 0.3213,
-  "rmse_seconds": 0.4576,
-  "r2": 0.5459
+  "best_iteration": 145,
+  "mae_seconds": 0.3024,
+  "rmse_seconds": 0.3791,
+  "r2": 0.6044
 }

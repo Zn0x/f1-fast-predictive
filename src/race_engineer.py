@@ -10,10 +10,12 @@ import requests
 import uvicorn
 
 from src.api import app
+from src.fuelcalculator import calculate_trimmed_lap_average
 
 API_HOST = "127.0.0.1"
 API_PORT = 8000
 API_URL = f"http://{API_HOST}:{API_PORT}"
+TRIM_EXTREME_LAPS = 1  # Elimina las N vueltas más rápidas y las N más lentas para el promedio
 
 # Mapa de ejecutables soportados
 SUPPORTED_SIMS = {
@@ -285,32 +287,39 @@ def run_lmu_session():
                             "track_temp": 25.0,
                             "air_temp": 20.0,
                             "fuel_remaining_kg": round(real_fuel, 2),
+                            "trim_n": TRIM_EXTREME_LAPS,
                         }
 
                         res = requests.post(f"{API_URL}/lap", json=payload).json()
                         strat = res.get("strategy", {})
                         decision = strat.get("Decision", "STAY OUT")
-                        detail = strat.get("reason") or strat.get("message") or ""
+                        pred_delta = strat.get("PredictedDelta_Plus3")
+                        detail = f"Delta +3v: {pred_delta:+.3f}s" if pred_delta is not None else ""
 
                         laps_left_on_fuel = int(real_fuel // avg_fuel_per_lap) if avg_fuel_per_lap > 0 else 0
 
                         print(
                             f"[Vuelta {completed_laps}] {lap_time:.3f}s | Gap: {gap_ahead:.2f}s | "
                             f"Tanque: {real_fuel:.2f}L (-{fuel_used_this_lap:.2f}L, ~{laps_left_on_fuel}v rest.) | "
-                            f"{decision} -> {detail}"
+                            f"{decision}{f' | {detail}' if detail else ''}"
                         )
 
                         # Guardar vueltas limpias (descarta vueltas > 8% más lentas que la mejor)
                         if not clean_lap_times or lap_time <= min(clean_lap_times) * 1.08:
                             clean_lap_times.append(lap_time)
 
-                        # Al juntar 3 vueltas limpias, pedir y anunciar el plan de combustible con consumo REAL
-                        if len(clean_lap_times) >= 3 and not fuel_plan_announced:
-                            avg_pace = sum(clean_lap_times) / len(clean_lap_times)
+                        # Al juntar suficientes vueltas limpias, pedir y anunciar el plan de combustible
+                        # usando promedio recortado (sin las N vueltas más rápidas ni las N más lentas)
+                        min_laps_for_plan = max(3, 2 * TRIM_EXTREME_LAPS + 1)
+                        if len(clean_lap_times) >= min_laps_for_plan and not fuel_plan_announced:
+                            trimmed_stats = calculate_trimmed_lap_average(
+                                clean_lap_times, trim_n=TRIM_EXTREME_LAPS
+                            )
+                            avg_pace = trimmed_stats["average_lap_time"]
                             plan = requests.get(
                                 f"{API_URL}/fuel-plan",
                                 params={
-                                    "avg_lap_time": round(avg_pace, 3),
+                                    "avg_lap_time": avg_pace,
                                     "fuel_per_lap": avg_fuel_per_lap,
                                     "race_minutes": target_race_minutes,
                                 },
@@ -325,11 +334,13 @@ def run_lmu_session():
                                 stops_txt = "sin paradas" if stops == 0 else f"con {stops} parada"
 
                                 print(
-                                    f"[Fuel Plan REAL] Consumo: {avg_fuel_per_lap:.2f}L/v | Ritmo: {avg_pace:.2f}s | "
+                                    f"[Fuel Plan REAL] Consumo: {avg_fuel_per_lap:.2f}L/v | "
+                                    f"Ritmo recortado (-{trimmed_stats['trimmed_each_side']}/+{trimmed_stats['trimmed_each_side']}): {avg_pace:.2f}s | "
                                     f"Qualy: {q_fuel}L | Carrera ({target_race_minutes}m / {r_laps}v): {r_fuel}L ({stops_txt})"
                                 )
                                 speak(
                                     f"Consumo real medido en {avg_fuel_per_lap:.2f} litros por vuelta. "
+                                    f"Ritmo promedio recortado en {avg_pace:.1f} segundos. "
                                     f"Para Qualy cargá {q_fuel} litros. Para carrera de {target_race_minutes} minutos "
                                     f"necesitás {r_fuel} litros, {stops_txt}."
                                 )
@@ -338,7 +349,7 @@ def run_lmu_session():
                         if 0 < laps_left_on_fuel <= 2 and real_fuel > 0.1:
                             speak(f"Atención, combustible crítico: {real_fuel:.1f} litros, te quedan {laps_left_on_fuel} vueltas.")
                         elif "BOX" in decision.upper() or "PIT WINDOW" in decision.upper():
-                            speak(f"Vuelta {completed_laps}. Ventana de parada abierta. {detail}")
+                            speak(f"Vuelta {completed_laps}. {decision}.")
                         elif 0.15 <= gap_ahead <= 1.5 and tyre_life >= 4:
                             speak(f"Estás a {gap_ahead:.1f} segundos del rival. Ventana de undercut posible.")
                         elif completed_laps % 3 == 0 and fuel_plan_announced:

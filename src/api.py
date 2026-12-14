@@ -1,4 +1,4 @@
-from src.fuelcalculator import calculate_fuel_strategy
+from src.fuelcalculator import calculate_fuel_strategy, calculate_trimmed_lap_average
 from collections import deque
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -7,7 +7,7 @@ import numpy as np
 # Reutilizamos el modelo y la lógica de decisión que armamos en el Sprint 1
 from src.strategy import load_trained_model, evaluate_pit_strategy
 
-app = FastAPI(title="F1 Predictive Race Engineer API", version="2.0")
+app = FastAPI(title="F1 Predictive Race Engineer API", version="2.1")
 
 # Cargamos el modelo XGBoost una sola vez al iniciar el servidor (para latencia < 5ms)
 model = load_trained_model()
@@ -23,6 +23,7 @@ class LapTelemetry(BaseModel):
     track_temp: float
     air_temp: float
     fuel_remaining_kg: float | None = None
+    trim_n: int = 1
 
 # --- Memoria en vivo de la sesión actual ---
 class RaceSessionState:
@@ -31,10 +32,17 @@ class RaceSessionState:
 
     def reset(self):
         self.current_stint = 1
-        self.corrected_lap_times = []           # Historial para calcular el ritmo base real del piloto
-        self.stint_deltas = deque(maxlen=4)     # Últimos 4 deltas del stint actual para rolling mean y slope
+        self.raw_lap_times = []                     # Vueltas limpias para promedio recortado
+        self.corrected_lap_times = []               # Historial para calcular el ritmo base real del piloto
+        self.stint_deltas = deque(maxlen=3)         # Últimos 3 deltas del stint actual para Rolling3LapDelta
+        self.stint_rolling_deltas = deque(maxlen=3) # Últimos 3 Rolling3LapDelta para StintDeltaSlope (diff(2))
 
 session_state = RaceSessionState()
+
+@app.get("/pace-summary")
+def get_pace_summary(trim_n: int = 1):
+    """Devuelve el promedio recortado de tiempos de vuelta (eliminando las N más rápidas y N más lentas)."""
+    return calculate_trimmed_lap_average(session_state.raw_lap_times, trim_n=trim_n)
 
 @app.get("/fuel-plan")
 def get_fuel_plan(
@@ -65,6 +73,7 @@ def process_lap(data: LapTelemetry):
     if data.stint != session_state.current_stint:
         session_state.current_stint = data.stint
         session_state.stint_deltas.clear()
+        session_state.stint_rolling_deltas.clear()
 
     # 2. Estimar combustible si el simulador no lo manda explícito y corregir tiempo de vuelta
     race_progress = data.lap_number / data.total_laps
@@ -75,6 +84,7 @@ def process_lap(data: LapTelemetry):
     # 3. Actualizar el ritmo base del piloto en esta pista (Percentil 10 de vueltas válidas)
     # Descartamos la vuelta 1 (largada desde parado) para no ensuciar el ritmo base
     if data.lap_number > 1:
+        session_state.raw_lap_times.append(data.lap_time_seconds)
         session_state.corrected_lap_times.append(fuel_corrected_time)
 
     if len(session_state.corrected_lap_times) > 0:
@@ -82,15 +92,15 @@ def process_lap(data: LapTelemetry):
     else:
         base_pace = fuel_corrected_time
 
-    # 4. Calcular Delta actual, Rolling3LapDelta y pendiente del stint en vivo
+    # 4. Calcular Delta actual, Rolling3LapDelta y pendiente del stint en vivo (paridad con features.py)
     current_delta = fuel_corrected_time - base_pace
     session_state.stint_deltas.append(current_delta)
 
-    recent_deltas = list(session_state.stint_deltas)
-    rolling_3lap_delta = float(np.mean(recent_deltas[-3:]))
-    
-    if len(recent_deltas) >= 3:
-        stint_slope = float(recent_deltas[-1] - recent_deltas[-3])
+    rolling_3lap_delta = float(np.mean(session_state.stint_deltas))
+    session_state.stint_rolling_deltas.append(rolling_3lap_delta)
+
+    if len(session_state.stint_rolling_deltas) >= 3:
+        stint_slope = float(session_state.stint_rolling_deltas[-1] - session_state.stint_rolling_deltas[-3])
     else:
         stint_slope = 0.0
 
@@ -105,11 +115,16 @@ def process_lap(data: LapTelemetry):
         track_temp=data.track_temp,
         air_temp=data.air_temp,
         rolling_3lap_delta=rolling_3lap_delta,
-        stint_slope=stint_slope
+        stint_slope=stint_slope,
+        fuel_remaining_kg=fuel_kg,
     )
+
+    trimmed_pace = calculate_trimmed_lap_average(session_state.raw_lap_times, trim_n=data.trim_n)
 
     return {
         "base_pace_seconds": round(base_pace, 3),
+        "trimmed_avg_lap_time": trimmed_pace["average_lap_time"],
+        "trimmed_pace_info": trimmed_pace,
         "current_delta": round(current_delta, 3),
         "strategy": decision_report
     }

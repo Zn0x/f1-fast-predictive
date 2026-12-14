@@ -45,7 +45,8 @@ def evaluate_pit_strategy(
     air_temp: float,
     rolling_3lap_delta: float,
     stint_slope: float,
-    pit_loss_seconds: float = 21.5
+    pit_loss_seconds: float = 21.5,
+    fuel_remaining_kg: float | None = None,
 ) -> dict:
     """
     Simula los próximos 6 giros comparando:
@@ -56,7 +57,11 @@ def evaluate_pit_strategy(
     hardness = compound_map[compound.upper()]
     
     race_progress = current_lap / total_laps
-    fuel_remaining = 110.0 * max(0.0, 1.0 - race_progress)
+    fuel_remaining = (
+        float(fuel_remaining_kg)
+        if fuel_remaining_kg is not None
+        else 110.0 * max(0.0, 1.0 - race_progress)
+    )
 
     # 1. Armamos el paquete de datos del estado actual
     state = {

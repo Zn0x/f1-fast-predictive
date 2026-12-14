@@ -1,6 +1,45 @@
 import math
 
 
+def calculate_trimmed_lap_average(lap_times: list[float], trim_n: int = 1) -> dict:
+    """
+    Elimina las N vueltas más rápidas y las N más lentas y devuelve el promedio del resto.
+    Si todavía no hay suficientes vueltas (> 2 * trim_n), recorta el máximo simétrico posible
+    sin vaciar la lista (o promedia todas si hay <= 2 vueltas).
+    """
+    valid_laps = sorted(t for t in lap_times if t > 0)
+    total = len(valid_laps)
+    if total == 0:
+        return {
+            "average_lap_time": 0.0,
+            "total_laps": 0,
+            "used_laps": 0,
+            "trimmed_each_side": 0,
+        }
+
+    requested_trim = max(0, int(trim_n))
+    if total > 2 * requested_trim:
+        effective_trim = requested_trim
+    elif total >= 3:
+        effective_trim = (total - 1) // 2
+    else:
+        effective_trim = 0
+
+    trimmed_laps = (
+        valid_laps[effective_trim : total - effective_trim]
+        if effective_trim > 0
+        else valid_laps
+    )
+    avg_time = sum(trimmed_laps) / len(trimmed_laps)
+
+    return {
+        "average_lap_time": round(avg_time, 3),
+        "total_laps": total,
+        "used_laps": len(trimmed_laps),
+        "trimmed_each_side": effective_trim,
+    }
+
+
 def calculate_fuel_strategy(
     avg_lap_time_sec: float,
     fuel_per_lap_liters: float,
