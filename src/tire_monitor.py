@@ -1,0 +1,1213 @@
+"""Módulo compartido de lectura de telemetría y neumáticos desde LMU_Data.
+
+Centraliza el acceso a la memoria compartida de Le Mans Ultimate (LMU_Data) para
+que tanto el ingeniero de voz (src/race_engineer.py) como el overlay visual
+(src/tire_overlay.py) consuman un único flujo de datos sin duplicar lecturas.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass, field
+import math
+import mmap
+import os
+import struct
+import threading
+import time
+
+
+# --- Constantes de memoria compartida LMU_Data ---
+LMU_MEM = "LMU_Data"
+LMU_MEM_SIZE = 327680  # 320 KiB: cubre scoring + los 104 slots de rF2VehicleTelemetry
+LMU_MEM_FALLBACK_SIZE = 262144
+VEHICLES_OFFSET = 2192
+VEHICLE_SIZE = 588
+MAX_SCORING_VEHICLES = 104
+TELEM_VEHICLES_OFFSET = 128468  # Inicio del array rF2VehicleTelemetry[104] en LMU_Data
+TELEM_NUM_VEHICLES_OFFSET = TELEM_VEHICLES_OFFSET - 4  # 128464: mNumVehicles / activeVehicles
+FUEL_OFFSET = 128992  # Legacy: offset de mFuel solo para el índice 0 (128468 + 524)
+
+WHEEL_NAMES: tuple[str, ...] = ("FL", "FR", "RL", "RR")
+WHEEL_LABELS_ES: dict[str, str] = {
+    "FL": "delantera izquierda",
+    "FR": "delantera derecha",
+    "RL": "trasera izquierda",
+    "RR": "trasera derecha",
+}
+
+# Umbrales térmicos (°C) por compuesto: (fría_max, óptima_max, sobrecalentamiento)
+COMPOUND_TEMP_THRESHOLDS: dict[str, tuple[float, float, float]] = {
+    "Soft": (70.0, 98.0, 105.0),
+    "Medium": (75.0, 102.0, 110.0),
+    "Hard": (80.0, 106.0, 115.0),
+    "Wet": (45.0, 75.0, 85.0),
+    "Unknown": (75.0, 102.0, 110.0),
+}
+
+
+# --- Estructuras ctypes (rFactor 2 / Le Mans Ultimate InternalsPlugin) ---
+class rF2Vec3(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("z", ctypes.c_double)]
+
+
+class rF2ScoringInfo(ctypes.Structure):
+    """ScoringInfoV01 (548 bytes, pack=4)."""
+
+    _pack_ = 4
+    _fields_ = [
+        ("mTrackName", ctypes.c_char * 64),
+        ("mSession", ctypes.c_int),
+        ("mCurrentET", ctypes.c_double),
+        ("mEndET", ctypes.c_double),
+        ("mMaxLaps", ctypes.c_int),
+        ("mLapDist", ctypes.c_double),
+        ("mResultsStreamPointer", ctypes.c_ubyte * 8),
+        ("mNumVehicles", ctypes.c_int),
+        ("mGamePhase", ctypes.c_ubyte),
+        ("mYellowFlagState", ctypes.c_byte),
+        ("mSectorFlag", ctypes.c_byte * 3),
+        ("mStartLight", ctypes.c_ubyte),
+        ("mNumRedLights", ctypes.c_ubyte),
+        ("mInRealtime", ctypes.c_bool),
+        ("mPlayerName", ctypes.c_char * 32),
+        ("mPlrFileName", ctypes.c_char * 64),
+        ("mDarkCloud", ctypes.c_double),
+        ("mRaining", ctypes.c_double),
+        ("mAmbientTemp", ctypes.c_double),
+        ("mTrackTemp", ctypes.c_double),
+        ("mWind", rF2Vec3),
+        ("mMinPathWetness", ctypes.c_double),
+        ("mMaxPathWetness", ctypes.c_double),
+        ("mGameMode", ctypes.c_ubyte),
+        ("mIsPasswordProtected", ctypes.c_bool),
+        ("mServerPort", ctypes.c_ushort),
+        ("mServerPublicIP", ctypes.c_uint),
+        ("mMaxPlayers", ctypes.c_int),
+        ("mServerName", ctypes.c_char * 32),
+        ("mStartET", ctypes.c_float),
+        ("mAvgPathWetness", ctypes.c_double),
+        ("mExpansion", ctypes.c_ubyte * 200),
+    ]
+
+
+SCORING_INFO_SIZE = ctypes.sizeof(rF2ScoringInfo)
+SCORING_INFO_OFFSET = VEHICLES_OFFSET - SCORING_INFO_SIZE  # 1644 bytes antes de vehScoringInfo[0]
+
+
+class rF2VehicleScoring(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("mID", ctypes.c_int),
+        ("mDriverName", ctypes.c_char * 32),
+        ("mVehicleName", ctypes.c_char * 64),
+        ("mTotalLaps", ctypes.c_short),
+        ("mSector", ctypes.c_byte),
+        ("mFinishStatus", ctypes.c_byte),
+        ("mLapDist", ctypes.c_double),
+        ("mPathLateral", ctypes.c_double),
+        ("mTrackEdge", ctypes.c_double),
+        ("mBestSector1", ctypes.c_double),
+        ("mBestSector2", ctypes.c_double),
+        ("mBestLapTime", ctypes.c_double),
+        ("mLastSector1", ctypes.c_double),
+        ("mLastSector2", ctypes.c_double),
+        ("mLastLapTime", ctypes.c_double),
+        ("mCurSector1", ctypes.c_double),
+        ("mCurSector2", ctypes.c_double),
+        ("mTimeBehindNext", ctypes.c_double),
+        ("mLapsBehindNext", ctypes.c_int),
+        ("mTimeBehindLeader", ctypes.c_double),
+        ("mLapsBehindLeader", ctypes.c_int),
+        ("mLapStartET", ctypes.c_double),
+        ("mPos", rF2Vec3),
+        ("mLocalVel", rF2Vec3),
+        ("mLocalAccel", rF2Vec3),
+        ("mOri", rF2Vec3 * 3),
+        ("mLocalRot", rF2Vec3),
+        ("mLocalRotAccel", rF2Vec3),
+        ("mHeadlights", ctypes.c_ubyte),
+        ("mPitState", ctypes.c_ubyte),
+        ("mServerScored", ctypes.c_ubyte),
+        ("mIndividualPhase", ctypes.c_ubyte),
+        ("mQualification", ctypes.c_int),
+        ("mTimeIntoLap", ctypes.c_double),
+        ("mEstimatedLapTime", ctypes.c_double),
+        ("mPathName", ctypes.c_char * 64),
+        ("mControl", ctypes.c_byte),
+        ("mInPits", ctypes.c_bool),
+        ("mPlace", ctypes.c_ubyte),
+        ("mVehicleClass", ctypes.c_char * 32),
+        ("mTimeBehindNextLap", ctypes.c_double),
+        ("mLapsBehindNextLap", ctypes.c_int),
+        ("mTimeBehindLeaderLap", ctypes.c_double),
+        ("mLapsBehindLeaderLap", ctypes.c_int),
+        ("mNetFlags", ctypes.c_ubyte),
+        ("mIsPlayer", ctypes.c_bool),
+        ("mControl2", ctypes.c_byte),
+        ("mExpansion", ctypes.c_ubyte * 18),
+    ]
+
+
+class rF2WheelTelemetry(ctypes.Structure):
+    """TelemWheelV01 (260 bytes, pack=4)."""
+
+    _pack_ = 4
+    _fields_ = [
+        ("mSuspensionDeflection", ctypes.c_double),
+        ("mRideHeight", ctypes.c_double),
+        ("mSuspForce", ctypes.c_double),
+        ("mBrakeTemp", ctypes.c_double),
+        ("mBrakePressure", ctypes.c_double),
+        ("mRotation", ctypes.c_double),
+        ("mLateralPatchVel", ctypes.c_double),
+        ("mLongitudinalPatchVel", ctypes.c_double),
+        ("mLateralGroundVel", ctypes.c_double),
+        ("mLongitudinalGroundVel", ctypes.c_double),
+        ("mCamber", ctypes.c_double),
+        ("mLateralForce", ctypes.c_double),
+        ("mLongitudinalForce", ctypes.c_double),
+        ("mTireLoad", ctypes.c_double),
+        ("mGripFract", ctypes.c_double),
+        ("mPressure", ctypes.c_double),
+        ("mTemperature", ctypes.c_double * 3),  # Kelvin: [Left, Center, Right]
+        ("mWear", ctypes.c_double),             # 1.0 = nueva, 0.0 = gastada
+        ("mTerrainName", ctypes.c_char * 16),
+        ("mSurfaceType", ctypes.c_ubyte),
+        ("mFlat", ctypes.c_bool),
+        ("mDetached", ctypes.c_bool),
+        ("mStaticUndeflectedRadius", ctypes.c_ubyte),
+        ("mVerticalTireDeflection", ctypes.c_double),
+        ("mWheelYLocation", ctypes.c_double),
+        ("mToe", ctypes.c_double),
+        ("mTireCarcassTemperature", ctypes.c_double),         # Kelvin
+        ("mTireInnerLayerTemperature", ctypes.c_double * 3),  # Kelvin
+        ("mExpansion", ctypes.c_ubyte * 24),
+    ]
+
+
+class rF2VehicleTelemetry(ctypes.Structure):
+    """TelemInfoV01 (1888 bytes, pack=4)."""
+
+    _pack_ = 4
+    _fields_ = [
+        ("mID", ctypes.c_int),
+        ("mDeltaTime", ctypes.c_double),
+        ("mElapsedTime", ctypes.c_double),
+        ("mLapNumber", ctypes.c_int),
+        ("mLapStartET", ctypes.c_double),
+        ("mVehicleName", ctypes.c_char * 64),
+        ("mTrackName", ctypes.c_char * 64),
+        ("mPos", rF2Vec3),
+        ("mLocalVel", rF2Vec3),
+        ("mLocalAccel", rF2Vec3),
+        ("mOri", rF2Vec3 * 3),
+        ("mLocalRot", rF2Vec3),
+        ("mLocalRotAccel", rF2Vec3),
+        ("mGear", ctypes.c_int),
+        ("mEngineRPM", ctypes.c_double),
+        ("mEngineWaterTemp", ctypes.c_double),
+        ("mEngineOilTemp", ctypes.c_double),
+        ("mClutchRPM", ctypes.c_double),
+        ("mUnfilteredThrottle", ctypes.c_double),
+        ("mUnfilteredBrake", ctypes.c_double),
+        ("mUnfilteredSteering", ctypes.c_double),
+        ("mUnfilteredClutch", ctypes.c_double),
+        ("mFilteredThrottle", ctypes.c_double),
+        ("mFilteredBrake", ctypes.c_double),
+        ("mFilteredSteering", ctypes.c_double),
+        ("mFilteredClutch", ctypes.c_double),
+        ("mSteeringShaftTorque", ctypes.c_double),
+        ("mFront3rdDeflection", ctypes.c_double),
+        ("mRear3rdDeflection", ctypes.c_double),
+        ("mFrontWingHeight", ctypes.c_double),
+        ("mFrontRideHeight", ctypes.c_double),
+        ("mRearRideHeight", ctypes.c_double),
+        ("mDrag", ctypes.c_double),
+        ("mFrontDownforce", ctypes.c_double),
+        ("mRearDownforce", ctypes.c_double),
+        ("mFuel", ctypes.c_double),  # offset 524 -> 128468 + 524 = 128992
+        ("mEngineMaxRPM", ctypes.c_double),
+        ("mScheduledStops", ctypes.c_ubyte),
+        ("mOverheating", ctypes.c_bool),
+        ("mDetached", ctypes.c_bool),
+        ("mHeadlights", ctypes.c_bool),
+        ("mDentSeverity", ctypes.c_ubyte * 8),
+        ("mLastImpactET", ctypes.c_double),
+        ("mLastImpactMagnitude", ctypes.c_double),
+        ("mLastImpactPos", rF2Vec3),
+        ("mEngineTorque", ctypes.c_double),
+        ("mCurrentSector", ctypes.c_int),
+        ("mSpeedLimiter", ctypes.c_ubyte),
+        ("mMaxGears", ctypes.c_ubyte),
+        ("mFrontTireCompoundIndex", ctypes.c_ubyte),
+        ("mRearTireCompoundIndex", ctypes.c_ubyte),
+        ("mFuelCapacity", ctypes.c_double),
+        ("mFrontFlapActivated", ctypes.c_ubyte),
+        ("mRearFlapActivated", ctypes.c_ubyte),
+        ("mRearFlapLegalStatus", ctypes.c_ubyte),
+        ("mIgnitionStarter", ctypes.c_ubyte),
+        ("mFrontTireCompoundName", ctypes.c_char * 18),
+        ("mRearTireCompoundName", ctypes.c_char * 18),
+        ("mSpeedLimiterAvailable", ctypes.c_ubyte),
+        ("mAntiStallActivated", ctypes.c_ubyte),
+        ("mUnused", ctypes.c_ubyte * 2),
+        ("mVisualSteeringWheelRange", ctypes.c_float),
+        ("mRearBrakeBias", ctypes.c_double),
+        ("mTurboBoostPressure", ctypes.c_double),
+        ("mPhysicsToGraphicsOffset", ctypes.c_float * 3),
+        ("mPhysicalSteeringWheelRange", ctypes.c_float),
+        ("mDeltaBest", ctypes.c_double),
+        ("mBatteryChargeFraction", ctypes.c_double),
+        ("mElectricBoostMotorTorque", ctypes.c_double),
+        ("mElectricBoostMotorRPM", ctypes.c_double),
+        ("mElectricBoostMotorTemperature", ctypes.c_double),
+        ("mElectricBoostMotorWaterTemperature", ctypes.c_double),
+        ("mElectricBoostMotorState", ctypes.c_ubyte),
+        ("mExpansion", ctypes.c_ubyte * 103),
+        ("mWheel", rF2WheelTelemetry * 4),
+    ]
+
+
+TELEM_VEHICLE_SIZE = ctypes.sizeof(rF2VehicleTelemetry)
+TELEM_FUEL_FIELD_OFFSET = rF2VehicleTelemetry.mFuel.offset
+assert TELEM_VEHICLES_OFFSET + TELEM_FUEL_FIELD_OFFSET == FUEL_OFFSET
+
+
+# --- Modelos de datos de salida ---
+@dataclass(frozen=True)
+class WheelState:
+    name: str
+    wear_pct: float | None
+    temp_c: float | None
+    temp_status: str
+    overheating: bool
+    avg_wear_per_lap: float | None = None
+    laps_remaining: float | None = None
+    flat: bool = False
+    detached: bool = False
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    timestamp: float
+    connected: bool
+    driver_name: str
+    vehicle_name: str
+    lap_number: int
+    in_pits: bool
+    last_lap_time: float
+    gap_ahead: float
+    fuel_liters: float
+    compound: str
+    wheels: dict[str, WheelState] = field(default_factory=dict)
+    critical_wheel: str | None = None
+    critical_wear_pct: float | None = None
+    critical_laps_remaining: float | None = None
+    clean_laps_recorded: int = 0
+    track_name: str = "Unknown"
+    fuel_capacity_liters: float = 100.0
+    last_s1_s: float | None = None
+    last_s2_s: float | None = None
+    last_s3_s: float | None = None
+    avg_wear_pct: float | None = None
+    stint_number: int = 1
+    last_lap_was_clean: bool = True
+    last_lap_in_pit: bool = False
+    rival_ahead_name: str | None = None
+    gap_ahead_s: float | None = None
+    last_lap_ahead_s: float | None = None
+    sector_delta_ahead: dict[str, float | None] | None = None
+    in_pits_ahead: bool = False
+    gap_behind_s: float | None = None
+    session_type: str = "UNKNOWN"
+
+
+# --- Helpers de normalización y parseo ---
+def normalize_compound(front_raw: bytes, rear_raw: bytes = b"") -> str:
+    """Normaliza el nombre del compuesto a Soft, Medium, Hard o Wet."""
+    for raw_bytes in (front_raw, rear_raw):
+        text = raw_bytes.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+        if not text:
+            continue
+        low = text.lower()
+        if any(k in low for k in ("wet", "rain", "inter", "lluvia")):
+            return "Wet"
+        if "soft" in low or "blando" in low:
+            return "Soft"
+        if "med" in low:
+            return "Medium"
+        if "hard" in low or "duro" in low:
+            return "Hard"
+        return text
+    return "Unknown"
+
+
+def get_temp_thresholds(compound: str) -> tuple[float, float, float]:
+    return COMPOUND_TEMP_THRESHOLDS.get(compound, COMPOUND_TEMP_THRESHOLDS["Unknown"])
+
+
+def classify_temperature(temp_c: float | None, compound: str) -> tuple[str, bool]:
+    """Devuelve (estado_térmico, está_sobrecalentada)."""
+    if temp_c is None:
+        return "desconocida", False
+    cold_max, opt_max, overheat_min = get_temp_thresholds(compound)
+    if temp_c >= overheat_min:
+        return "alta", True
+    if temp_c > opt_max:
+        return "alta", False
+    if temp_c < cold_max:
+        return "fría", False
+    return "óptima", False
+
+
+def map_session_type(m_session: int) -> str:
+    """Mapea rF2ScoringInfo.mSession a PRACTICE / QUALY / WARMUP / RACE."""
+    if 0 <= m_session <= 4:
+        return "PRACTICE"
+    if 5 <= m_session <= 8:
+        return "QUALY"
+    if m_session == 9:
+        return "WARMUP"
+    if 10 <= m_session <= 13:
+        return "RACE"
+    return "UNKNOWN"
+
+
+def _is_valid_scoring_info(info: rF2ScoringInfo, track_name_hint: bytes = b"") -> bool:
+    if not (0 <= int(info.mSession) <= 13):
+        return False
+    info_track = info.mTrackName.split(b"\x00", 1)[0]
+    if track_name_hint and info_track:
+        if track_name_hint.lower() not in info_track.lower() and info_track.lower() not in track_name_hint.lower():
+            return False
+    # Validar que el bloque esté poblado (track name o distancia de vuelta o tiempo > 0)
+    has_track = len(info_track) >= 2
+    has_lap_dist = 100.0 <= float(info.mLapDist) <= 50000.0
+    has_et = 0.0 <= float(info.mCurrentET) <= 1e7 and (float(info.mCurrentET) > 0.0 or float(info.mEndET) > 0.0)
+    return has_track or has_lap_dist or has_et
+
+
+def find_scoring_info(
+    raw: bytes,
+    track_name_hint: bytes = b"",
+    cached_offset: int | None = None,
+) -> tuple[rF2ScoringInfo | None, int | None]:
+    """Lee rF2ScoringInfo desde LMU_Data (offset estándar + sonda por mTrackName si hay header extra)."""
+    raw_len = len(raw)
+
+    def _read_at(offset: int) -> rF2ScoringInfo | None:
+        if offset < 0 or offset + SCORING_INFO_SIZE > raw_len:
+            return None
+        return rF2ScoringInfo.from_buffer_copy(raw[offset : offset + SCORING_INFO_SIZE])
+
+    # 1. Offset cacheado o estándar inmediato antes de VEHICLES_OFFSET
+    for cand in (cached_offset, SCORING_INFO_OFFSET, 0):
+        if cand is None:
+            continue
+        info = _read_at(cand)
+        if info is not None and _is_valid_scoring_info(info, track_name_hint):
+            return info, cand
+
+    # 2. Fallback: buscar mTrackName en la región previa a VEHICLES_OFFSET
+    if len(track_name_hint) >= 3:
+        search_from = 0
+        limit = min(raw_len, VEHICLES_OFFSET)
+        while True:
+            pos = raw.find(track_name_hint, search_from, limit)
+            if pos == -1:
+                break
+            info = _read_at(pos)
+            if info is not None and _is_valid_scoring_info(info, track_name_hint):
+                return info, pos
+            search_from = pos + 1
+
+    return None, None
+
+
+def _clean_cstr(raw_bytes: bytes) -> str:
+    return raw_bytes.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+
+
+def find_class_rivals(raw: bytes, player: rF2VehicleScoring) -> dict[str, object]:
+    """
+    Extrae del scoring de LMU/rF2 el rival inmediatamente adelante (y detrás) en la misma clase.
+    Devuelve gap_ahead_s, last_lap_ahead_s, sector_delta_ahead, in_pits_ahead y gap_behind_s.
+    """
+    player_id = int(player.mID)
+    player_place = int(player.mPlace)
+    player_class = _clean_cstr(player.mVehicleClass).lower()
+
+    rival_ahead: rF2VehicleScoring | None = None
+    rival_behind: rF2VehicleScoring | None = None
+
+    if player_place > 0:
+        for idx in range(MAX_SCORING_VEHICLES):
+            start = VEHICLES_OFFSET + idx * VEHICLE_SIZE
+            if start + VEHICLE_SIZE > len(raw):
+                break
+            v = rF2VehicleScoring.from_buffer_copy(raw[start : start + VEHICLE_SIZE])
+            v_place = int(v.mPlace)
+            if v_place <= 0 or int(v.mID) == player_id:
+                continue
+            v_class = _clean_cstr(v.mVehicleClass).lower()
+            if player_class and v_class and v_class != player_class:
+                continue
+
+            if v_place < player_place:
+                if rival_ahead is None or v_place > int(rival_ahead.mPlace):
+                    rival_ahead = v
+            elif v_place > player_place:
+                if rival_behind is None or v_place < int(rival_behind.mPlace):
+                    rival_behind = v
+
+    gap_ahead_s: float | None = None
+    last_lap_ahead_s: float | None = None
+    sector_delta_ahead: dict[str, float | None] | None = None
+    in_pits_ahead = False
+    rival_ahead_name: str | None = None
+
+    if rival_ahead is not None:
+        rival_ahead_name = _clean_cstr(rival_ahead.mDriverName) or None
+        in_pits_ahead = bool(rival_ahead.mInPits)
+
+        if int(rival_ahead.mPlace) == player_place - 1 and player.mTimeBehindNext >= 0.0:
+            gap_ahead_s = round(float(player.mTimeBehindNext), 3)
+        elif player.mTimeBehindLeader >= 0.0 and rival_ahead.mTimeBehindLeader >= 0.0:
+            diff = float(player.mTimeBehindLeader) - float(rival_ahead.mTimeBehindLeader)
+            if diff >= 0.0:
+                gap_ahead_s = round(diff, 3)
+        if gap_ahead_s is None and player.mTimeBehindNext > 0.0:
+            gap_ahead_s = round(float(player.mTimeBehindNext), 3)
+
+        if rival_ahead.mLastLapTime > 0.0:
+            last_lap_ahead_s = round(float(rival_ahead.mLastLapTime), 3)
+
+        p_s1, p_s2, p_s3 = _extract_last_sectors(player)
+        r_s1, r_s2, r_s3 = _extract_last_sectors(rival_ahead)
+        deltas = {
+            "S1": round(p_s1 - r_s1, 3) if p_s1 is not None and r_s1 is not None else None,
+            "S2": round(p_s2 - r_s2, 3) if p_s2 is not None and r_s2 is not None else None,
+            "S3": round(p_s3 - r_s3, 3) if p_s3 is not None and r_s3 is not None else None,
+        }
+        if any(v is not None for v in deltas.values()):
+            sector_delta_ahead = deltas
+    elif player.mTimeBehindNext > 0.0:
+        gap_ahead_s = round(float(player.mTimeBehindNext), 3)
+
+    gap_behind_s: float | None = None
+    if rival_behind is not None:
+        if int(rival_behind.mPlace) == player_place + 1 and rival_behind.mTimeBehindNext >= 0.0:
+            gap_behind_s = round(float(rival_behind.mTimeBehindNext), 3)
+        elif rival_behind.mTimeBehindLeader >= 0.0 and player.mTimeBehindLeader >= 0.0:
+            diff_b = float(rival_behind.mTimeBehindLeader) - float(player.mTimeBehindLeader)
+            if diff_b >= 0.0:
+                gap_behind_s = round(diff_b, 3)
+
+    return {
+        "rival_ahead_name": rival_ahead_name,
+        "gap_ahead_s": gap_ahead_s,
+        "last_lap_ahead_s": last_lap_ahead_s,
+        "sector_delta_ahead": sector_delta_ahead,
+        "in_pits_ahead": in_pits_ahead,
+        "gap_behind_s": gap_behind_s,
+    }
+
+
+def get_lmu_player(raw: bytes) -> rF2VehicleScoring | None:
+    """Obtiene el struct rF2VehicleScoring del jugador priorizando mIsPlayer == 1."""
+    fallback_driver: rF2VehicleScoring | None = None
+    for idx in range(MAX_SCORING_VEHICLES):
+        start = VEHICLES_OFFSET + idx * VEHICLE_SIZE
+        if start + VEHICLE_SIZE > len(raw):
+            break
+        v = rF2VehicleScoring.from_buffer_copy(raw[start : start + VEHICLE_SIZE])
+        if bool(v.mIsPlayer):
+            return v
+        if fallback_driver is None and b"Klobuchar" in v.mDriverName:
+            fallback_driver = v
+    return fallback_driver
+
+
+def get_lmu_num_vehicles(raw: bytes) -> int:
+    """Lee mNumVehicles del encabezado de telemetría (int32 rF2 o uint8 activeVehicles LMU)."""
+    max_slots = max(0, (len(raw) - TELEM_VEHICLES_OFFSET) // TELEM_VEHICLE_SIZE)
+    if max_slots == 0:
+        return 0
+    if 0 <= TELEM_NUM_VEHICLES_OFFSET and TELEM_NUM_VEHICLES_OFFSET + 4 <= len(raw):
+        num_i32 = struct.unpack_from("<i", raw, TELEM_NUM_VEHICLES_OFFSET)[0]
+        if 1 <= num_i32 <= MAX_SCORING_VEHICLES:
+            return min(num_i32, max_slots)
+        num_u8 = raw[TELEM_NUM_VEHICLES_OFFSET]
+        if 1 <= num_u8 <= MAX_SCORING_VEHICLES:
+            return min(num_u8, max_slots)
+    return min(MAX_SCORING_VEHICLES, max_slots)
+
+
+def _is_telem_populated(telem: rF2VehicleTelemetry) -> bool:
+    if telem.mVehicleName.split(b"\x00", 1)[0]:
+        return True
+    if telem.mElapsedTime > 0.0 or telem.mFuel > 0.0 or telem.mFuelCapacity > 0.0:
+        return True
+    for idx in range(4):
+        w = telem.mWheel[idx]
+        if w.mWear > 0.0 or _extract_wheel_temp_c(w) is not None:
+            return True
+    return False
+
+
+def _telem_matches_player(
+    telem: rF2VehicleTelemetry, player_id: int, veh_name_clean: bytes
+) -> bool:
+    if int(telem.mID) != player_id:
+        return False
+    t_name = telem.mVehicleName.split(b"\x00", 1)[0]
+    if veh_name_clean and t_name and t_name != veh_name_clean:
+        return False
+    if player_id == 0 and not t_name and not _is_telem_populated(telem):
+        return False
+    return True
+
+
+def find_player_telemetry(
+    raw: bytes, player: rF2VehicleScoring | None = None
+) -> tuple[rF2VehicleTelemetry | None, int | None]:
+    """Busca el struct rF2VehicleTelemetry del jugador iterando mNumVehicles por mID == player_id."""
+    if player is None:
+        player = get_lmu_player(raw)
+    if player is None:
+        return None, None
+
+    raw_len = len(raw)
+    player_id = int(player.mID)
+    veh_name_clean = player.mVehicleName.split(b"\x00", 1)[0]
+    max_slots = max(0, (raw_len - TELEM_VEHICLES_OFFSET) // TELEM_VEHICLE_SIZE)
+    num_vehicles = get_lmu_num_vehicles(raw)
+
+    def _read_at(offset: int) -> rF2VehicleTelemetry | None:
+        if offset < 0 or offset + TELEM_VEHICLE_SIZE > raw_len:
+            return None
+        return rF2VehicleTelemetry.from_buffer_copy(
+            raw[offset : offset + TELEM_VEHICLE_SIZE]
+        )
+
+    # 1. Iterar explícitamente por mNumVehicles buscando telemetry.mID == player_id
+    for idx in range(num_vehicles):
+        offset = TELEM_VEHICLES_OFFSET + idx * TELEM_VEHICLE_SIZE
+        telem = _read_at(offset)
+        if telem is not None and _telem_matches_player(telem, player_id, veh_name_clean):
+            return telem, offset
+
+    # 2. Si mNumVehicles estuviera desactualizado, revisar el resto de slots válidos por mID
+    for idx in range(num_vehicles, max_slots):
+        offset = TELEM_VEHICLES_OFFSET + idx * TELEM_VEHICLE_SIZE
+        telem = _read_at(offset)
+        if telem is not None and _telem_matches_player(telem, player_id, veh_name_clean):
+            return telem, offset
+
+    # 3. Fallback por firma de mVehicleName en la región de telemetría (> 64000), exigiendo mismo mID
+    if len(veh_name_clean) >= 4:
+        name_field_offset = rF2VehicleTelemetry.mVehicleName.offset
+        search_from = 64000
+        while True:
+            pos = raw.find(veh_name_clean, search_from)
+            if pos == -1:
+                break
+            cand_offset = pos - name_field_offset
+            telem = _read_at(cand_offset)
+            if (
+                telem is not None
+                and int(telem.mID) == player_id
+                and 0.0 <= telem.mFuel <= 200.0
+            ):
+                return telem, cand_offset
+            search_from = pos + 1
+
+    return None, None
+
+
+def get_lmu_fuel(raw: bytes, player: rF2VehicleScoring | None = None) -> float:
+    """Lee mFuel (litros) del rF2VehicleTelemetry que matchea el mID del jugador."""
+    telem, _ = find_player_telemetry(raw, player)
+    if telem is not None and 0.0 <= telem.mFuel <= 200.0:
+        return round(float(telem.mFuel), 3)
+    return 0.0
+
+
+def _kelvin_to_celsius(val_k: float) -> float | None:
+    if 200.0 <= val_k <= 600.0:
+        return val_k - 273.15
+    return None
+
+
+def _extract_wheel_temp_c(wheel: rF2WheelTelemetry) -> float | None:
+    surface_temps = [
+        c for k in wheel.mTemperature if (c := _kelvin_to_celsius(k)) is not None
+    ]
+    if surface_temps:
+        return round(sum(surface_temps) / len(surface_temps), 1)
+    carcass = _kelvin_to_celsius(wheel.mTireCarcassTemperature)
+    if carcass is not None:
+        return round(carcass, 1)
+    inner_temps = [
+        c
+        for k in wheel.mTireInnerLayerTemperature
+        if (c := _kelvin_to_celsius(k)) is not None
+    ]
+    if inner_temps:
+        return round(sum(inner_temps) / len(inner_temps), 1)
+    return None
+
+
+def is_valid_wear_pct(wear_pct: float | None, *, allow_zero: bool = False) -> bool:
+    """Valida que el porcentaje de vida de goma sea finito y confiable (descarta None, NaN y 0.0 falso)."""
+    if wear_pct is None or not math.isfinite(wear_pct):
+        return False
+    if wear_pct < 0.0 or wear_pct > 100.0:
+        return False
+    if wear_pct == 0.0 and not allow_zero:
+        return False
+    return True
+
+
+def _extract_wheel_wear_pct(
+    wheel: rF2WheelTelemetry,
+    temp_c: float | None,
+    *,
+    allow_zero_if_flat: bool = False,
+) -> float | None:
+    wear = float(wheel.mWear)
+    if not math.isfinite(wear):
+        return None
+    # Descarta subnormales/ruido (< 0.005 -> < 0.5%) que antes se redondeaban a 0.0%
+    if 0.005 <= wear <= 1.0:
+        return round(wear * 100.0, 1)
+    # Solo aceptar 0.0% si ya hubo lectura válida previa y la rueda reporta pinchadura real
+    if wear == 0.0 and allow_zero_if_flat and temp_c is not None and bool(wheel.mFlat):
+        return 0.0
+    return None
+
+
+def _extract_last_sectors(
+    player: rF2VehicleScoring,
+) -> tuple[float | None, float | None, float | None]:
+    """Convierte mLastSector1, mLastSector2 (acumulado S1+S2 en rF2/LMU) y mLastLapTime en (s1, s2, s3)."""
+    s1_raw = float(player.mLastSector1)
+    s2_cum = float(player.mLastSector2)
+    lap_raw = float(player.mLastLapTime)
+
+    s1 = round(s1_raw, 3) if 0.5 < s1_raw < 300.0 else None
+    if s1 is not None and s2_cum > s1_raw + 0.5 and s2_cum < 600.0:
+        s2 = round(s2_cum - s1_raw, 3)
+    else:
+        s2 = None
+
+    if s1 is not None and s2 is not None and lap_raw > s2_cum + 0.5 and lap_raw < 900.0:
+        s3 = round(lap_raw - s2_cum, 3)
+    else:
+        s3 = None
+
+    return s1, s2, s3
+
+
+# --- Monitor compartido thread-safe ---
+class TireMonitor:
+    """Lector único de LMU_Data y calculador de desgaste promedio por vuelta."""
+
+    def __init__(self, mem_name: str = LMU_MEM, mem_size: int = LMU_MEM_SIZE):
+        self.mem_name = mem_name
+        self.mem_size = mem_size
+        self._mm: mmap.mmap | None = None
+        self._mm_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._latest: TelemetrySnapshot | None = None
+        self._cached_telem_offset: int | None = None
+        self._cached_scoring_info_offset: int | None = None
+
+        # Estado de seguimiento de desgaste por stint
+        self._last_vehicle: str = ""
+        self._last_lap: int | None = None
+        self._pit_during_lap: bool = False
+        self._lap_start_wear: dict[str, float | None] = {w: None for w in WHEEL_NAMES}
+        self._last_valid_wear: dict[str, float | None] = {w: None for w in WHEEL_NAMES}
+        self._last_compound: str = "Unknown"
+        self._wear_deltas: dict[str, list[float]] = {w: [] for w in WHEEL_NAMES}
+        self._clean_laps_recorded: int = 0
+        self._stint_number: int = 1
+        self._last_lap_was_clean: bool = True
+        self._last_lap_in_pit: bool = False
+        self._has_seen_positive_wear: bool = False
+        self._last_wear_debug_ts: float = 0.0
+        self._logged_offset_probe: bool = False
+        self._debug_wear: bool = os.environ.get("LMU_DEBUG_WEAR", "").strip() in ("1", "true", "True")
+
+    @property
+    def is_connected(self) -> bool:
+        with self._mm_lock:
+            return self._mm is not None
+
+    def connect(self) -> bool:
+        """Intenta enlazar con la memoria compartida LMU_Data."""
+        with self._mm_lock:
+            if self._mm is not None:
+                return True
+            sizes_to_try = [self.mem_size]
+            if LMU_MEM_FALLBACK_SIZE < self.mem_size:
+                sizes_to_try.append(LMU_MEM_FALLBACK_SIZE)
+
+            for size in sizes_to_try:
+                try:
+                    mm = mmap.mmap(-1, size, tagname=self.mem_name, access=mmap.ACCESS_READ)
+                    mm.seek(0)
+                    raw = mm.read(size)
+                    if get_lmu_player(raw) is not None:
+                        self._mm = mm
+                        self.mem_size = size
+                        return True
+                    mm.close()
+                except Exception:
+                    continue
+            return False
+
+    def close(self) -> None:
+        with self._mm_lock:
+            if self._mm is not None:
+                try:
+                    self._mm.close()
+                except Exception:
+                    pass
+                self._mm = None
+        with self._lock:
+            self._cached_telem_offset = None
+            if self._latest is not None:
+                self._latest = TelemetrySnapshot(
+                    timestamp=time.time(),
+                    connected=False,
+                    driver_name=self._latest.driver_name,
+                    vehicle_name=self._latest.vehicle_name,
+                    lap_number=self._latest.lap_number,
+                    in_pits=self._latest.in_pits,
+                    last_lap_time=self._latest.last_lap_time,
+                    gap_ahead=self._latest.gap_ahead,
+                    fuel_liters=self._latest.fuel_liters,
+                    compound=self._latest.compound,
+                    wheels=self._latest.wheels,
+                    critical_wheel=self._latest.critical_wheel,
+                    critical_wear_pct=self._latest.critical_wear_pct,
+                    critical_laps_remaining=self._latest.critical_laps_remaining,
+                    clean_laps_recorded=self._latest.clean_laps_recorded,
+                    track_name=self._latest.track_name,
+                    fuel_capacity_liters=self._latest.fuel_capacity_liters,
+                    last_s1_s=self._latest.last_s1_s,
+                    last_s2_s=self._latest.last_s2_s,
+                    last_s3_s=self._latest.last_s3_s,
+                    avg_wear_pct=self._latest.avg_wear_pct,
+                    stint_number=self._latest.stint_number,
+                    last_lap_was_clean=self._latest.last_lap_was_clean,
+                    last_lap_in_pit=self._latest.last_lap_in_pit,
+                    rival_ahead_name=self._latest.rival_ahead_name,
+                    gap_ahead_s=self._latest.gap_ahead_s,
+                    last_lap_ahead_s=self._latest.last_lap_ahead_s,
+                    sector_delta_ahead=self._latest.sector_delta_ahead,
+                    in_pits_ahead=self._latest.in_pits_ahead,
+                    gap_behind_s=self._latest.gap_behind_s,
+                    session_type=self._latest.session_type,
+                )
+
+    def reset_stint(self, current_wear: dict[str, float | None] | None = None) -> None:
+        """Reinicia el historial de desgaste tras un cambio de neumáticos."""
+        self._wear_deltas = {w: [] for w in WHEEL_NAMES}
+        self._clean_laps_recorded = 0
+        self._pit_during_lap = False
+        self._has_seen_positive_wear = False
+        if current_wear is not None:
+            self._lap_start_wear = dict(current_wear)
+            self._last_valid_wear = dict(current_wear)
+            if any(w is not None and w > 0.0 for w in current_wear.values()):
+                self._has_seen_positive_wear = True
+        else:
+            self._lap_start_wear = {w: None for w in WHEEL_NAMES}
+            self._last_valid_wear = {w: None for w in WHEEL_NAMES}
+
+    def reset_session(self) -> None:
+        """Reinicia todo el estado de sesión y cache de offsets."""
+        with self._lock:
+            self._cached_telem_offset = None
+            self._cached_scoring_info_offset = None
+            self._last_lap = None
+            self._last_compound = "Unknown"
+            self._stint_number = 1
+            self._last_lap_was_clean = True
+            self._last_lap_in_pit = False
+            self.reset_stint()
+
+    def get_latest_snapshot(self) -> TelemetrySnapshot | None:
+        """Devuelve el último snapshot leído sin tocar mmap (uso seguro desde UI)."""
+        with self._lock:
+            return self._latest
+
+    def poll(self) -> TelemetrySnapshot | None:
+        """Lee LMU_Data una sola vez de forma thread-safe y actualiza el snapshot compartido."""
+        if not self.is_connected and not self.connect():
+            return None
+        with self._mm_lock:
+            if self._mm is None:
+                return None
+            try:
+                self._mm.seek(0)
+                raw = self._mm.read(self.mem_size)
+            except Exception:
+                raw = None
+        if raw is None:
+            self.close()
+            return None
+        return self.update_from_raw(raw)
+
+    def _find_player_telemetry(
+        self, raw: bytes, player: rF2VehicleScoring
+    ) -> rF2VehicleTelemetry | None:
+        raw_len = len(raw)
+        player_id = int(player.mID)
+        veh_name_clean = player.mVehicleName.split(b"\x00", 1)[0]
+
+        # 1. Usar offset cacheado si sigue matcheando el mismo player_id
+        if self._cached_telem_offset is not None:
+            off = self._cached_telem_offset
+            if 0 <= off and off + TELEM_VEHICLE_SIZE <= raw_len:
+                telem = rF2VehicleTelemetry.from_buffer_copy(
+                    raw[off : off + TELEM_VEHICLE_SIZE]
+                )
+                if _telem_matches_player(telem, player_id, veh_name_clean):
+                    return telem
+            self._cached_telem_offset = None
+
+        # 2. Buscar iterando por mNumVehicles en TELEM_VEHICLES_OFFSET
+        telem, found_offset = find_player_telemetry(raw, player)
+        if telem is not None and found_offset is not None:
+            self._cached_telem_offset = found_offset
+        return telem
+
+    def update_from_raw(self, raw: bytes) -> TelemetrySnapshot | None:
+        """Parsea un buffer de LMU_Data, actualiza métricas de desgaste y retorna snapshot."""
+        player = get_lmu_player(raw)
+        if player is None:
+            return None
+
+        driver = player.mDriverName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip() or "Piloto"
+        vehicle = player.mVehicleName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+        completed_laps = int(player.mTotalLaps)
+        in_pits = bool(player.mInPits)
+        last_lap_time = float(player.mLastLapTime)
+        rivals = find_class_rivals(raw, player)
+        gap_ahead_s = rivals["gap_ahead_s"]  # type: ignore[assignment]
+        gap_ahead = float(gap_ahead_s) if gap_ahead_s is not None else float(player.mTimeBehindNext)
+        last_s1_s, last_s2_s, last_s3_s = _extract_last_sectors(player)
+
+        telem = self._find_player_telemetry(raw, player)
+        track_hint = (
+            telem.mTrackName.split(b"\x00", 1)[0]
+            if telem is not None
+            else b""
+        )
+        scoring_info, found_scoring_off = find_scoring_info(
+            raw,
+            track_name_hint=track_hint,
+            cached_offset=self._cached_scoring_info_offset,
+        )
+        if found_scoring_off is not None:
+            self._cached_scoring_info_offset = found_scoring_off
+        session_type = (
+            map_session_type(int(scoring_info.mSession))
+            if scoring_info is not None
+            else "UNKNOWN"
+        )
+        if telem is not None and 0.0 <= telem.mFuel <= 200.0:
+            fuel_liters = round(float(telem.mFuel), 3)
+        else:
+            fuel_liters = 0.0
+
+        if telem is not None and 5.0 <= telem.mFuelCapacity <= 250.0:
+            fuel_capacity_liters = round(float(telem.mFuelCapacity), 1)
+        else:
+            fuel_capacity_liters = 100.0
+
+        if telem is not None:
+            track_name = (
+                telem.mTrackName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+                or "Unknown"
+            )
+            compound = normalize_compound(
+                telem.mFrontTireCompoundName, telem.mRearTireCompoundName
+            )
+            allow_zero_flat = self._has_seen_positive_wear and (
+                self._clean_laps_recorded > 0 or completed_laps > 0
+            )
+            raw_wheels: dict[str, tuple[float | None, float | None, bool, bool]] = {}
+            raw_mwear_values: list[float] = []
+            raw_mflat_values: list[bool] = []
+            raw_temp_values: list[float | None] = []
+            for idx, w_name in enumerate(WHEEL_NAMES):
+                w_struct = telem.mWheel[idx]
+                temp_c = _extract_wheel_temp_c(w_struct)
+                wear_pct = _extract_wheel_wear_pct(
+                    w_struct, temp_c, allow_zero_if_flat=allow_zero_flat
+                )
+                raw_mwear_values.append(float(w_struct.mWear))
+                raw_mflat_values.append(bool(w_struct.mFlat))
+                raw_temp_values.append(temp_c)
+                raw_wheels[w_name] = (
+                    wear_pct,
+                    temp_c,
+                    bool(w_struct.mFlat),
+                    bool(w_struct.mDetached),
+                )
+
+            # Log puntual/debug de valores crudos de mWear para diagnosticar lecturas en 0% o --%
+            now_mono = time.monotonic()
+            all_wear_missing = all(raw_wheels[w][0] is None for w in WHEEL_NAMES)
+            any_temp_present = any(t is not None for t in raw_temp_values)
+            should_log_debug = (
+                self._debug_wear and (now_mono - self._last_wear_debug_ts) >= 2.0
+            ) or (
+                all_wear_missing
+                and any_temp_present
+                and (now_mono - self._last_wear_debug_ts) >= 15.0
+            )
+            if should_log_debug:
+                self._last_wear_debug_ts = now_mono
+                wear_str = ", ".join(
+                    f"{w}={val:.6g}" for w, val in zip(WHEEL_NAMES, raw_mwear_values)
+                )
+                temp_str = ", ".join(
+                    f"{w}={f'{t:.1f}C' if t is not None else 'None'}"
+                    for w, t in zip(WHEEL_NAMES, raw_temp_values)
+                )
+                print(
+                    f"[TireMonitor DEBUG] raw mWear: {wear_str} | "
+                    f"mFlat: {raw_mflat_values} | temp: {temp_str} | "
+                    f"telem_offset={self._cached_telem_offset}"
+                )
+                # Sonda única de offsets cercanos en mWheel[0] por si LMU desplazó mWear
+                if all_wear_missing and not self._logged_offset_probe:
+                    self._logged_offset_probe = True
+                    w0_bytes = bytes(telem.mWheel[0])
+                    candidates: list[str] = []
+                    for probe_off in range(0, len(w0_bytes) - 8 + 1, 4):
+                        val = struct.unpack_from("<d", w0_bytes, probe_off)[0]
+                        if math.isfinite(val) and 0.2 <= val <= 1.0:
+                            candidates.append(f"+{probe_off}={val:.4f}")
+                    print(
+                        f"[TireMonitor DEBUG] mWheel[0] doubles en [0.2..1.0] (mWear esperado en +152): "
+                        f"{', '.join(candidates) if candidates else 'ninguno'}"
+                    )
+        else:
+            track_name = "Unknown"
+            compound = "Unknown"
+            raw_wheels = {w: (None, None, False, False) for w in WHEEL_NAMES}
+
+        curr_wear = {w: raw_wheels[w][0] for w in WHEEL_NAMES}
+
+        with self._lock:
+            # Detectar nueva sesión o cambio de auto
+            if (
+                (self._last_lap is not None and completed_laps < self._last_lap)
+                or (vehicle and self._last_vehicle and vehicle != self._last_vehicle)
+            ):
+                self._cached_telem_offset = None
+                self._stint_number = 1
+                self._last_lap_was_clean = True
+                self._last_lap_in_pit = False
+                self.reset_stint(curr_wear)
+                self._last_lap = completed_laps
+
+            if vehicle:
+                self._last_vehicle = vehicle
+
+            # Detectar cambio de neumáticos en boxes (subida de vida > 2% o cambio de compuesto)
+            tire_changed = False
+            if (
+                compound != "Unknown"
+                and self._last_compound != "Unknown"
+                and compound != self._last_compound
+            ):
+                tire_changed = True
+            else:
+                for w in WHEEL_NAMES:
+                    w_now = curr_wear[w]
+                    w_prev = self._last_valid_wear[w]
+                    if w_now is not None and w_prev is not None and w_now > w_prev + 2.0:
+                        tire_changed = True
+                        break
+
+            if tire_changed:
+                self._stint_number += 1
+                self.reset_stint(curr_wear)
+                self._last_lap = completed_laps
+
+            if compound != "Unknown":
+                self._last_compound = compound
+
+            if in_pits:
+                self._pit_during_lap = True
+
+            # Inicializar base de vuelta si es la primera lectura válida
+            if self._last_lap is None:
+                self._last_lap = completed_laps
+                self._lap_start_wear = dict(curr_wear)
+            else:
+                # Completar valores faltantes de inicio de vuelta si recién aparecieron
+                for w in WHEEL_NAMES:
+                    if self._lap_start_wear[w] is None and curr_wear[w] is not None:
+                        self._lap_start_wear[w] = curr_wear[w]
+
+            # Al cruzar línea de meta: registrar desgaste de vuelta limpia
+            if completed_laps > self._last_lap:
+                is_clean_lap = not self._pit_during_lap and not in_pits
+                self._last_lap_was_clean = is_clean_lap
+                self._last_lap_in_pit = self._pit_during_lap or in_pits
+                if is_clean_lap:
+                    any_valid_delta = False
+                    for w in WHEEL_NAMES:
+                        start_w = self._lap_start_wear[w]
+                        end_w = curr_wear[w]
+                        if (
+                            start_w is not None
+                            and end_w is not None
+                            and start_w > 0.0
+                            and end_w > 0.0
+                        ):
+                            delta = round(start_w - end_w, 4)
+                            # Filtrar valores nulos, negativos o saltos irreales
+                            if 0.0 < delta <= 40.0:
+                                self._wear_deltas[w].append(delta)
+                                any_valid_delta = True
+                    if any_valid_delta:
+                        self._clean_laps_recorded += 1
+
+                self._last_lap = completed_laps
+                self._pit_during_lap = in_pits
+                self._lap_start_wear = dict(curr_wear)
+
+            for w in WHEEL_NAMES:
+                if curr_wear[w] is not None and curr_wear[w] > 0.0:
+                    self._last_valid_wear[w] = curr_wear[w]
+                    self._has_seen_positive_wear = True
+
+            # Progreso de vuelta actual para estimación temprana en pista si aún no hubo vuelta limpia completa
+            time_into_lap = float(player.mTimeIntoLap)
+            est_lap_time = float(player.mEstimatedLapTime)
+            lap_progress: float | None = None
+            if not in_pits and est_lap_time > 10.0 and time_into_lap > 0.0:
+                lap_progress = min(1.0, time_into_lap / est_lap_time)
+
+            # Construir estado por rueda y estimaciones de vida útil restante
+            wheels_state: dict[str, WheelState] = {}
+            for w in WHEEL_NAMES:
+                wear_pct, temp_c, is_flat, is_detached = raw_wheels[w]
+                temp_status, overheating = classify_temperature(temp_c, compound)
+                deltas = self._wear_deltas[w]
+                avg_wear = round(sum(deltas) / len(deltas), 3) if deltas else None
+
+                # Estimación preliminar durante la primera vuelta en pista (>= 25% de vuelta)
+                if (
+                    avg_wear is None
+                    and lap_progress is not None
+                    and lap_progress >= 0.25
+                    and wear_pct is not None
+                    and wear_pct > 0.0
+                    and self._lap_start_wear[w] is not None
+                ):
+                    partial_delta = self._lap_start_wear[w] - wear_pct  # type: ignore[operator]
+                    if 0.2 <= partial_delta <= 40.0:
+                        avg_wear = round(partial_delta / lap_progress, 3)
+
+                if (
+                    wear_pct is not None
+                    and wear_pct > 0.0
+                    and avg_wear is not None
+                    and avg_wear > 0.0
+                ):
+                    laps_rem = round(wear_pct / avg_wear, 1)
+                else:
+                    laps_rem = None
+
+                wheels_state[w] = WheelState(
+                    name=w,
+                    wear_pct=wear_pct,
+                    temp_c=temp_c,
+                    temp_status=temp_status,
+                    overheating=overheating,
+                    avg_wear_per_lap=avg_wear,
+                    laps_remaining=laps_rem,
+                    flat=is_flat,
+                    detached=is_detached,
+                )
+
+            # Identificar rueda más castigada (menor % de vida restante válida; ignora None/NaN/0.0 falso)
+            allow_zero_critical = self._has_seen_positive_wear and (
+                self._clean_laps_recorded > 0 or completed_laps > 0
+            )
+            valid_wheels = [
+                ws
+                for ws in wheels_state.values()
+                if is_valid_wear_pct(ws.wear_pct, allow_zero=allow_zero_critical and ws.flat)
+            ]
+            if valid_wheels:
+                crit = min(valid_wheels, key=lambda ws: ws.wear_pct)  # type: ignore[arg-type]
+                critical_wheel = crit.name
+                critical_wear_pct = crit.wear_pct
+                avg_wear_pct = round(
+                    sum(ws.wear_pct for ws in valid_wheels if ws.wear_pct is not None) / len(valid_wheels),
+                    2,
+                )
+                if crit.laps_remaining is not None:
+                    critical_laps_remaining = crit.laps_remaining
+                else:
+                    est_list = [
+                        ws.laps_remaining
+                        for ws in valid_wheels
+                        if ws.laps_remaining is not None
+                    ]
+                    critical_laps_remaining = min(est_list) if est_list else None
+            else:
+                critical_wheel = None
+                critical_wear_pct = None
+                critical_laps_remaining = None
+                avg_wear_pct = None
+
+            snapshot = TelemetrySnapshot(
+                timestamp=time.time(),
+                connected=True,
+                driver_name=driver,
+                vehicle_name=vehicle,
+                lap_number=completed_laps,
+                in_pits=in_pits,
+                last_lap_time=last_lap_time,
+                gap_ahead=gap_ahead,
+                fuel_liters=fuel_liters,
+                compound=compound,
+                wheels=wheels_state,
+                critical_wheel=critical_wheel,
+                critical_wear_pct=critical_wear_pct,
+                critical_laps_remaining=critical_laps_remaining,
+                clean_laps_recorded=self._clean_laps_recorded,
+                track_name=track_name,
+                fuel_capacity_liters=fuel_capacity_liters,
+                last_s1_s=last_s1_s,
+                last_s2_s=last_s2_s,
+                last_s3_s=last_s3_s,
+                avg_wear_pct=avg_wear_pct,
+                stint_number=self._stint_number,
+                last_lap_was_clean=self._last_lap_was_clean,
+                last_lap_in_pit=self._last_lap_in_pit,
+                rival_ahead_name=rivals["rival_ahead_name"],  # type: ignore[arg-type]
+                gap_ahead_s=gap_ahead_s,  # type: ignore[arg-type]
+                last_lap_ahead_s=rivals["last_lap_ahead_s"],  # type: ignore[arg-type]
+                sector_delta_ahead=rivals["sector_delta_ahead"],  # type: ignore[arg-type]
+                in_pits_ahead=bool(rivals["in_pits_ahead"]),
+                gap_behind_s=rivals["gap_behind_s"],  # type: ignore[arg-type]
+                session_type=session_type,
+            )
+            self._latest = snapshot
+            return snapshot
