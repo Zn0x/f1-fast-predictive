@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.fuelcalculator import calculate_recommended_fuel_load
 from src.setup_advisor import generate_setup_advice
 from src.tire_monitor import TelemetrySnapshot, TireMonitor
 
@@ -122,6 +123,7 @@ class SetupOverlayWindow(QWidget):
         self._fuel_used_per_lap_l: float | None = None
         self._fuel_margin_laps: float | None = None
         self._can_save_a_stop: bool = False
+        self.last_fuel_summary: dict[str, Any] | None = None
 
         self.setWindowTitle("LMU Setup Advisor Overlay")
         self.setWindowFlags(
@@ -223,6 +225,36 @@ class SetupOverlayWindow(QWidget):
             grid.addWidget(tile, row, col)
         root.addLayout(grid)
 
+        # Franja de combustible en vivo: L/vuelta, vueltas restantes y litros recomendados a cargar
+        fuel_box = QFrame()
+        fuel_box.setObjectName("fuelStrip")
+        fuel_box.setStyleSheet(
+            """
+            QFrame#fuelStrip {
+                background-color: rgba(30, 41, 59, 175);
+                border: 1px solid rgba(148, 163, 184, 80);
+                border-radius: 6px;
+            }
+            """
+        )
+        fuel_layout = QVBoxLayout(fuel_box)
+        fuel_layout.setContentsMargins(8, 4, 8, 4)
+        fuel_layout.setSpacing(1)
+
+        self.lbl_fuel_info = QLabel("FUEL: esperando consumo...")
+        self.lbl_fuel_info.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        self.lbl_fuel_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_fuel_info.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+        fuel_layout.addWidget(self.lbl_fuel_info)
+
+        self.lbl_fuel_load = QLabel("Cargar: -- L (+1v margen)")
+        self.lbl_fuel_load.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        self.lbl_fuel_load.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_fuel_load.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+        fuel_layout.addWidget(self.lbl_fuel_load)
+
+        root.addWidget(fuel_box)
+
         # Pie: diagnóstico de balance
         self.lbl_footer = QLabel("Balance: esperando telemetría...")
         self.lbl_footer.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
@@ -270,14 +302,101 @@ class SetupOverlayWindow(QWidget):
             diag = diag[:40] + "…"
         self.lbl_footer.setText(diag)
 
+    def _update_fuel_panel(
+        self,
+        snap: TelemetrySnapshot | None,
+        *,
+        effective_mode: str = "RACE",
+    ) -> dict[str, Any] | None:
+        if snap is None or not snap.connected:
+            self.last_fuel_summary = None
+            self.lbl_fuel_info.setText("FUEL: -- L/v · -- v. rest.")
+            self.lbl_fuel_info.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+            self.lbl_fuel_load.setText("Cargar: -- L")
+            self.lbl_fuel_load.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+            return None
+
+        effective_fpl = (
+            self._fuel_used_per_lap_l
+            if self._fuel_used_per_lap_l is not None
+            else snap.avg_fuel_per_lap_l
+        )
+        avg_lap_time = snap.avg_lap_time_s or (
+            snap.last_lap_time if snap.last_lap_time > 10.0 else None
+        )
+        fuel_info = calculate_recommended_fuel_load(
+            fuel_remaining_liters=snap.fuel_liters,
+            fuel_per_lap_liters=effective_fpl,
+            tank_capacity_liters=snap.fuel_capacity_liters,
+            avg_lap_time_sec=avg_lap_time,
+            session_time_remaining_s=snap.session_time_remaining_s,
+            session_laps_remaining=snap.session_laps_remaining,
+            session_type=effective_mode,
+            safety_margin_laps=1.0,
+        )
+        self.last_fuel_summary = fuel_info
+
+        fpl = fuel_info["fuel_per_lap_liters"]
+        laps_rem = fuel_info["laps_remaining_in_tank"]
+        rec_total = fuel_info["recommended_total_fuel_liters"]
+        to_add = fuel_info["fuel_to_add_liters"]
+
+        if fpl is None or laps_rem is None or rec_total is None:
+            self.lbl_fuel_info.setText(f"FUEL: {snap.fuel_liters:.1f}L · midiendo L/v")
+            self.lbl_fuel_info.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+            self.lbl_fuel_load.setText(fuel_info["overlay_label"])
+            self.lbl_fuel_load.setStyleSheet(f"color: {COLOR_MUTED}; background: transparent;")
+            return fuel_info
+
+        if laps_rem <= 2.0:
+            info_color = COLOR_ALERT
+        elif laps_rem <= 4.0:
+            info_color = COLOR_WARN
+        else:
+            info_color = COLOR_OK
+
+        self.lbl_fuel_info.setText(f"FUEL: {fpl:.2f} L/v · ~{laps_rem:.1f} v. rest.")
+        self.lbl_fuel_info.setStyleSheet(f"color: {info_color}; background: transparent;")
+
+        self.lbl_fuel_load.setText(fuel_info["overlay_label"])
+        if fuel_info["session_type"] in ("PRACTICE", "WARMUP"):
+            load_color = "#cbd5e1"
+        elif to_add is not None and to_add > 0.0:
+            load_color = COLOR_WARN
+        else:
+            load_color = COLOR_OK
+        self.lbl_fuel_load.setStyleSheet(f"color: {load_color}; background: transparent;")
+
+        return fuel_info
+
     def apply_snapshot(self, snap: TelemetrySnapshot | None) -> None:
         if snap is None or not snap.connected:
             self._apply_mode_badge(self.session_mode)
             self.lbl_track.setText("SETUP · ESPERANDO LMU")
             for key, tile in self.tiles.items():
                 tile.update_card(tile.lbl_title.text(), "--", "muted")
+            self._update_fuel_panel(None)
             self.lbl_footer.setText("Sin telemetría activa")
             return
+
+        if self.session_mode == "AUTO":
+            effective_mode = (
+                snap.session_type if snap.session_type != "UNKNOWN" else "RACE"
+            )
+        else:
+            effective_mode = self.session_mode
+
+        fuel_info = self._update_fuel_panel(snap, effective_mode=effective_mode)
+        effective_fpl = (
+            self._fuel_used_per_lap_l
+            if self._fuel_used_per_lap_l is not None
+            else snap.avg_fuel_per_lap_l
+        )
+        effective_margin = (
+            self._fuel_margin_laps
+            if self._fuel_margin_laps is not None
+            else (fuel_info["laps_remaining_in_tank"] if fuel_info else None)
+        )
 
         wear_by_wheel = {
             w: snap.wheels[w].wear_pct if w in snap.wheels else None
@@ -288,20 +407,14 @@ class SetupOverlayWindow(QWidget):
             for w in ("FL", "FR", "RL", "RR")
         }
         track = snap.track_name if snap.track_name != "Unknown" else self.default_track
-        if self.session_mode == "AUTO":
-            effective_mode = (
-                snap.session_type if snap.session_type != "UNKNOWN" else "RACE"
-            )
-        else:
-            effective_mode = self.session_mode
 
         advice = generate_setup_advice(
             track_name=track,
             car_name=snap.vehicle_name or None,
             wear_by_wheel=wear_by_wheel,
             temp_by_wheel=temp_by_wheel,
-            fuel_used_per_lap_l=self._fuel_used_per_lap_l,
-            fuel_margin_laps=self._fuel_margin_laps,
+            fuel_used_per_lap_l=effective_fpl,
+            fuel_margin_laps=effective_margin,
             can_save_a_stop=self._can_save_a_stop,
             session_mode=effective_mode,
         )

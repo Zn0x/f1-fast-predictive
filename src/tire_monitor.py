@@ -15,6 +15,9 @@ import os
 import struct
 import threading
 import time
+from typing import Any
+
+from src.fuelcalculator import calculate_clean_fuel_consumption
 
 
 # --- Constantes de memoria compartida LMU_Data ---
@@ -22,13 +25,21 @@ LMU_MEM = "LMU_Data"
 LMU_MEM_SIZE = 327680  # 320 KiB: cubre scoring + los 104 slots de rF2VehicleTelemetry
 LMU_MEM_FALLBACK_SIZE = 262144
 VEHICLES_OFFSET = 2192
-VEHICLE_SIZE = 588
+VEHICLE_SIZE = 584
 MAX_SCORING_VEHICLES = 104
 TELEM_VEHICLES_OFFSET = 128468  # Inicio del array rF2VehicleTelemetry[104] en LMU_Data
-TELEM_NUM_VEHICLES_OFFSET = TELEM_VEHICLES_OFFSET - 4  # 128464: mNumVehicles / activeVehicles
+TELEM_NUM_VEHICLES_OFFSET = TELEM_VEHICLES_OFFSET - 4  # 128464: activeVehicles, playerVehicleIdx, playerHasVehicle
 FUEL_OFFSET = 128992  # Legacy: offset de mFuel solo para el índice 0 (128468 + 524)
 
 WHEEL_NAMES: tuple[str, ...] = ("FL", "FR", "RL", "RR")
+GENERIC_CAR_NAMES: frozenset[str] = frozenset({"", "wec", "unknown", "auto", "car", "none", "n/a"})
+
+
+def is_valid_car_name(name: str | None) -> bool:
+    """Valida que el nombre de auto no sea vacío ni un placeholder genérico (ej. 'WEC')."""
+    if not name:
+        return False
+    return name.strip().lower() not in GENERIC_CAR_NAMES
 WHEEL_LABELS_ES: dict[str, str] = {
     "FL": "delantera izquierda",
     "FR": "delantera derecha",
@@ -93,60 +104,71 @@ class rF2ScoringInfo(ctypes.Structure):
 
 
 SCORING_INFO_SIZE = ctypes.sizeof(rF2ScoringInfo)
-SCORING_INFO_OFFSET = VEHICLES_OFFSET - SCORING_INFO_SIZE  # 1644 bytes antes de vehScoringInfo[0]
+SCORING_INFO_OFFSET = 1632  # Offset real en LMU_Data (560 bytes antes de vehScoringInfo[0] en 2192)
 
 
 class rF2VehicleScoring(ctypes.Structure):
+    """VehicleScoringInfoV01 oficial de rF2 / LMU (584 bytes exactos, pack=4)."""
+
     _pack_ = 4
     _fields_ = [
-        ("mID", ctypes.c_int),
-        ("mDriverName", ctypes.c_char * 32),
-        ("mVehicleName", ctypes.c_char * 64),
-        ("mTotalLaps", ctypes.c_short),
-        ("mSector", ctypes.c_byte),
-        ("mFinishStatus", ctypes.c_byte),
-        ("mLapDist", ctypes.c_double),
-        ("mPathLateral", ctypes.c_double),
-        ("mTrackEdge", ctypes.c_double),
-        ("mBestSector1", ctypes.c_double),
-        ("mBestSector2", ctypes.c_double),
-        ("mBestLapTime", ctypes.c_double),
-        ("mLastSector1", ctypes.c_double),
-        ("mLastSector2", ctypes.c_double),
-        ("mLastLapTime", ctypes.c_double),
-        ("mCurSector1", ctypes.c_double),
-        ("mCurSector2", ctypes.c_double),
-        ("mTimeBehindNext", ctypes.c_double),
-        ("mLapsBehindNext", ctypes.c_int),
-        ("mTimeBehindLeader", ctypes.c_double),
-        ("mLapsBehindLeader", ctypes.c_int),
-        ("mLapStartET", ctypes.c_double),
-        ("mPos", rF2Vec3),
-        ("mLocalVel", rF2Vec3),
-        ("mLocalAccel", rF2Vec3),
-        ("mOri", rF2Vec3 * 3),
-        ("mLocalRot", rF2Vec3),
-        ("mLocalRotAccel", rF2Vec3),
-        ("mHeadlights", ctypes.c_ubyte),
-        ("mPitState", ctypes.c_ubyte),
-        ("mServerScored", ctypes.c_ubyte),
-        ("mIndividualPhase", ctypes.c_ubyte),
-        ("mQualification", ctypes.c_int),
-        ("mTimeIntoLap", ctypes.c_double),
-        ("mEstimatedLapTime", ctypes.c_double),
-        ("mPathName", ctypes.c_char * 64),
-        ("mControl", ctypes.c_byte),
-        ("mInPits", ctypes.c_bool),
-        ("mPlace", ctypes.c_ubyte),
-        ("mVehicleClass", ctypes.c_char * 32),
-        ("mTimeBehindNextLap", ctypes.c_double),
-        ("mLapsBehindNextLap", ctypes.c_int),
-        ("mTimeBehindLeaderLap", ctypes.c_double),
-        ("mLapsBehindLeaderLap", ctypes.c_int),
-        ("mNetFlags", ctypes.c_ubyte),
-        ("mIsPlayer", ctypes.c_bool),
-        ("mControl2", ctypes.c_byte),
-        ("mExpansion", ctypes.c_ubyte * 18),
+        ("mID", ctypes.c_int),                        # 0
+        ("mDriverName", ctypes.c_char * 32),          # 4
+        ("mVehicleName", ctypes.c_char * 64),         # 36
+        ("mTotalLaps", ctypes.c_short),               # 100
+        ("mSector", ctypes.c_byte),                   # 102
+        ("mFinishStatus", ctypes.c_byte),             # 103
+        ("mLapDist", ctypes.c_double),                # 104
+        ("mPathLateral", ctypes.c_double),            # 112
+        ("mTrackEdge", ctypes.c_double),              # 120
+        ("mBestSector1", ctypes.c_double),            # 128
+        ("mBestSector2", ctypes.c_double),            # 136
+        ("mBestLapTime", ctypes.c_double),            # 144
+        ("mLastSector1", ctypes.c_double),            # 152
+        ("mLastSector2", ctypes.c_double),            # 160
+        ("mLastLapTime", ctypes.c_double),            # 168
+        ("mCurSector1", ctypes.c_double),             # 176
+        ("mCurSector2", ctypes.c_double),             # 184
+        ("mNumPitstops", ctypes.c_short),             # 192
+        ("mNumPenalties", ctypes.c_short),            # 194
+        ("mIsPlayer", ctypes.c_bool),                 # 196
+        ("mControl", ctypes.c_byte),                  # 197
+        ("mInPits", ctypes.c_bool),                   # 198
+        ("mPlace", ctypes.c_ubyte),                   # 199
+        ("mVehicleClass", ctypes.c_char * 32),        # 200
+        ("mTimeBehindNext", ctypes.c_double),         # 232
+        ("mLapsBehindNext", ctypes.c_int),            # 240
+        ("mTimeBehindLeader", ctypes.c_double),       # 244
+        ("mLapsBehindLeader", ctypes.c_int),          # 252
+        ("mLapStartET", ctypes.c_double),             # 256
+        ("mPos", rF2Vec3),                            # 264
+        ("mLocalVel", rF2Vec3),                       # 288
+        ("mLocalAccel", rF2Vec3),                     # 312
+        ("mOri", rF2Vec3 * 3),                        # 336
+        ("mLocalRot", rF2Vec3),                       # 408
+        ("mLocalRotAccel", rF2Vec3),                  # 432
+        ("mHeadlights", ctypes.c_ubyte),              # 456
+        ("mPitState", ctypes.c_ubyte),                # 457
+        ("mServerScored", ctypes.c_ubyte),            # 458
+        ("mIndividualPhase", ctypes.c_ubyte),         # 459
+        ("mQualification", ctypes.c_int),             # 460
+        ("mTimeIntoLap", ctypes.c_double),            # 464
+        ("mEstimatedLapTime", ctypes.c_double),       # 472
+        ("mPitGroup", ctypes.c_char * 24),            # 480
+        ("mFlag", ctypes.c_ubyte),                    # 504
+        ("mUnderYellow", ctypes.c_bool),              # 505
+        ("mCountLapFlag", ctypes.c_ubyte),            # 506
+        ("mInGarageStall", ctypes.c_bool),            # 507
+        ("mUpgradePack", ctypes.c_ubyte * 16),        # 508
+        ("mPitLapDist", ctypes.c_float),              # 524
+        ("mBestLapSector1", ctypes.c_float),          # 528
+        ("mBestLapSector2", ctypes.c_float),          # 532
+        ("mSteamID", ctypes.c_uint64),                # 536
+        ("mVehFilename", ctypes.c_char * 32),         # 544
+        ("mAttackMode", ctypes.c_short),              # 576
+        ("mFuelFraction", ctypes.c_ubyte),            # 578
+        ("mDRSState", ctypes.c_bool),                 # 579
+        ("mExpansion", ctypes.c_ubyte * 4),           # 580 -> total 584 bytes
     ]
 
 
@@ -322,6 +344,15 @@ class TelemetrySnapshot:
     in_pits_ahead: bool = False
     gap_behind_s: float | None = None
     session_type: str = "UNKNOWN"
+    best_lap_time: float | None = None
+    session_time_remaining_s: float | None = None
+    session_laps_remaining: int | None = None
+    avg_fuel_per_lap_l: float | None = None
+    fuel_clean_laps_used: int = 0
+    avg_lap_time_s: float | None = None
+    player_id: int | None = None
+    vehicle_class: str = ""
+    has_telemetry: bool = False
 
 
 # --- Helpers de normalización y parseo ---
@@ -515,34 +546,57 @@ def find_class_rivals(raw: bytes, player: rF2VehicleScoring) -> dict[str, object
     }
 
 
+IS_PLAYER_OFFSET = rF2VehicleScoring.mIsPlayer.offset
+
+
 def get_lmu_player(raw: bytes) -> rF2VehicleScoring | None:
-    """Obtiene el struct rF2VehicleScoring del jugador priorizando mIsPlayer == 1."""
-    fallback_driver: rF2VehicleScoring | None = None
+    """
+    Obtiene estrictamente el struct rF2VehicleScoring del jugador con mIsPlayer == 1.
+    Nunca devuelve otro auto de la grilla ni usa fallbacks de nombre/índice.
+    Si el jugador no aparece en el tick actual (ej. pantalla de carga), devuelve None.
+    """
+    raw_len = len(raw)
     for idx in range(MAX_SCORING_VEHICLES):
         start = VEHICLES_OFFSET + idx * VEHICLE_SIZE
-        if start + VEHICLE_SIZE > len(raw):
+        if start + VEHICLE_SIZE > raw_len:
             break
+        # Exigir byte exacto == 1 (evita falsos positivos con memoria sin inicializar)
+        if raw[start + IS_PLAYER_OFFSET] != 1:
+            continue
         v = rF2VehicleScoring.from_buffer_copy(raw[start : start + VEHICLE_SIZE])
-        if bool(v.mIsPlayer):
-            return v
-        if fallback_driver is None and b"Klobuchar" in v.mDriverName:
-            fallback_driver = v
-    return fallback_driver
+        if int(v.mID) < 0:
+            continue
+        if not _clean_cstr(v.mDriverName) and not _clean_cstr(v.mVehicleName):
+            continue
+        return v
+    return None
+
+
+def get_lmu_telem_header(raw: bytes) -> tuple[int, int | None, bool]:
+    """
+    Lee el encabezado nativo de telemetría LMU en TELEM_NUM_VEHICLES_OFFSET:
+    (activeVehicles, playerVehicleIdx, playerHasVehicle).
+    Si el formato es int32 legado de rF2 (byte2 == 0), devuelve (num_vehicles, None, False).
+    """
+    max_slots = max(0, (len(raw) - TELEM_VEHICLES_OFFSET) // TELEM_VEHICLE_SIZE)
+    if max_slots == 0:
+        return 0, None, False
+    if 0 <= TELEM_NUM_VEHICLES_OFFSET and TELEM_NUM_VEHICLES_OFFSET + 4 <= len(raw):
+        b0, b1, b2, b3 = raw[TELEM_NUM_VEHICLES_OFFSET : TELEM_NUM_VEHICLES_OFFSET + 4]
+        if b2 == 1 and b3 == 0 and 1 <= b0 <= MAX_SCORING_VEHICLES and b1 < b0:
+            return min(int(b0), max_slots), int(b1), True
+        num_i32 = struct.unpack_from("<i", raw, TELEM_NUM_VEHICLES_OFFSET)[0]
+        if 1 <= num_i32 <= MAX_SCORING_VEHICLES:
+            return min(num_i32, max_slots), None, False
+        if 1 <= b0 <= MAX_SCORING_VEHICLES:
+            return min(int(b0), max_slots), None, False
+    return min(MAX_SCORING_VEHICLES, max_slots), None, False
 
 
 def get_lmu_num_vehicles(raw: bytes) -> int:
     """Lee mNumVehicles del encabezado de telemetría (int32 rF2 o uint8 activeVehicles LMU)."""
-    max_slots = max(0, (len(raw) - TELEM_VEHICLES_OFFSET) // TELEM_VEHICLE_SIZE)
-    if max_slots == 0:
-        return 0
-    if 0 <= TELEM_NUM_VEHICLES_OFFSET and TELEM_NUM_VEHICLES_OFFSET + 4 <= len(raw):
-        num_i32 = struct.unpack_from("<i", raw, TELEM_NUM_VEHICLES_OFFSET)[0]
-        if 1 <= num_i32 <= MAX_SCORING_VEHICLES:
-            return min(num_i32, max_slots)
-        num_u8 = raw[TELEM_NUM_VEHICLES_OFFSET]
-        if 1 <= num_u8 <= MAX_SCORING_VEHICLES:
-            return min(num_u8, max_slots)
-    return min(MAX_SCORING_VEHICLES, max_slots)
+    num_vehicles, _, _ = get_lmu_telem_header(raw)
+    return num_vehicles
 
 
 def _is_telem_populated(telem: rF2VehicleTelemetry) -> bool:
@@ -583,7 +637,7 @@ def find_player_telemetry(
     player_id = int(player.mID)
     veh_name_clean = player.mVehicleName.split(b"\x00", 1)[0]
     max_slots = max(0, (raw_len - TELEM_VEHICLES_OFFSET) // TELEM_VEHICLE_SIZE)
-    num_vehicles = get_lmu_num_vehicles(raw)
+    num_vehicles, player_idx_hint, has_player_hint = get_lmu_telem_header(raw)
 
     def _read_at(offset: int) -> rF2VehicleTelemetry | None:
         if offset < 0 or offset + TELEM_VEHICLE_SIZE > raw_len:
@@ -591,6 +645,13 @@ def find_player_telemetry(
         return rF2VehicleTelemetry.from_buffer_copy(
             raw[offset : offset + TELEM_VEHICLE_SIZE]
         )
+
+    # 0. Fast-path usando playerVehicleIdx del header nativo LMU, validando mID exacto
+    if has_player_hint and player_idx_hint is not None and player_idx_hint < max_slots:
+        hint_offset = TELEM_VEHICLES_OFFSET + player_idx_hint * TELEM_VEHICLE_SIZE
+        telem_hint = _read_at(hint_offset)
+        if telem_hint is not None and _telem_matches_player(telem_hint, player_id, veh_name_clean):
+            return telem_hint, hint_offset
 
     # 1. Iterar explícitamente por mNumVehicles buscando telemetry.mID == player_id
     for idx in range(num_vehicles):
@@ -606,31 +667,13 @@ def find_player_telemetry(
         if telem is not None and _telem_matches_player(telem, player_id, veh_name_clean):
             return telem, offset
 
-    # 3. Fallback por firma de mVehicleName en la región de telemetría (> 64000), exigiendo mismo mID
-    if len(veh_name_clean) >= 4:
-        name_field_offset = rF2VehicleTelemetry.mVehicleName.offset
-        search_from = 64000
-        while True:
-            pos = raw.find(veh_name_clean, search_from)
-            if pos == -1:
-                break
-            cand_offset = pos - name_field_offset
-            telem = _read_at(cand_offset)
-            if (
-                telem is not None
-                and int(telem.mID) == player_id
-                and 0.0 <= telem.mFuel <= 200.0
-            ):
-                return telem, cand_offset
-            search_from = pos + 1
-
     return None, None
 
 
 def get_lmu_fuel(raw: bytes, player: rF2VehicleScoring | None = None) -> float:
     """Lee mFuel (litros) del rF2VehicleTelemetry que matchea el mID del jugador."""
     telem, _ = find_player_telemetry(raw, player)
-    if telem is not None and 0.0 <= telem.mFuel <= 200.0:
+    if telem is not None and 0.0 <= telem.mFuel <= 300.0:
         return round(float(telem.mFuel), 3)
     return 0.0
 
@@ -727,6 +770,7 @@ class TireMonitor:
 
         # Estado de seguimiento de desgaste por stint
         self._last_vehicle: str = ""
+        self._last_player_id: int | None = None
         self._last_lap: int | None = None
         self._pit_during_lap: bool = False
         self._lap_start_wear: dict[str, float | None] = {w: None for w in WHEEL_NAMES}
@@ -741,6 +785,14 @@ class TireMonitor:
         self._last_wear_debug_ts: float = 0.0
         self._logged_offset_probe: bool = False
         self._debug_wear: bool = os.environ.get("LMU_DEBUG_WEAR", "").strip() in ("1", "true", "True")
+
+        # Estado de seguimiento de combustible y ritmo limpio por sesión
+        self._fuel_lap_start: float | None = None
+        self._fuel_lap_records: list[dict[str, Any]] = []
+        self._avg_fuel_per_lap_l: float | None = None
+        self._fuel_clean_laps_used: int = 0
+        self._clean_lap_times: list[float] = []
+        self._avg_lap_time_s: float | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -835,11 +887,18 @@ class TireMonitor:
         with self._lock:
             self._cached_telem_offset = None
             self._cached_scoring_info_offset = None
+            self._last_player_id = None
             self._last_lap = None
             self._last_compound = "Unknown"
             self._stint_number = 1
             self._last_lap_was_clean = True
             self._last_lap_in_pit = False
+            self._fuel_lap_start = None
+            self._fuel_lap_records.clear()
+            self._avg_fuel_per_lap_l = None
+            self._fuel_clean_laps_used = 0
+            self._clean_lap_times.clear()
+            self._avg_lap_time_s = None
             self.reset_stint()
 
     def get_latest_snapshot(self) -> TelemetrySnapshot | None:
@@ -894,8 +953,10 @@ class TireMonitor:
         if player is None:
             return None
 
-        driver = player.mDriverName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip() or "Piloto"
-        vehicle = player.mVehicleName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
+        player_id = int(player.mID)
+        driver = _clean_cstr(player.mDriverName) or "Piloto"
+        vehicle = _clean_cstr(player.mVehicleName)
+        vehicle_class = _clean_cstr(player.mVehicleClass)
         completed_laps = int(player.mTotalLaps)
         in_pits = bool(player.mInPits)
         last_lap_time = float(player.mLastLapTime)
@@ -905,6 +966,8 @@ class TireMonitor:
         last_s1_s, last_s2_s, last_s3_s = _extract_last_sectors(player)
 
         telem = self._find_player_telemetry(raw, player)
+        if not vehicle and telem is not None:
+            vehicle = _clean_cstr(telem.mVehicleName)
         track_hint = (
             telem.mTrackName.split(b"\x00", 1)[0]
             if telem is not None
@@ -922,12 +985,25 @@ class TireMonitor:
             if scoring_info is not None
             else "UNKNOWN"
         )
-        if telem is not None and 0.0 <= telem.mFuel <= 200.0:
+        session_time_remaining_s: float | None = None
+        session_laps_remaining: int | None = None
+        if scoring_info is not None:
+            cur_et = float(scoring_info.mCurrentET)
+            end_et = float(scoring_info.mEndET)
+            if math.isfinite(cur_et) and math.isfinite(end_et) and 0.0 <= cur_et < end_et < 1e7:
+                session_time_remaining_s = round(end_et - cur_et, 1)
+            max_laps = int(scoring_info.mMaxLaps)
+            if 0 < max_laps < 10000 and max_laps >= completed_laps:
+                session_laps_remaining = max_laps - completed_laps
+
+        best_lap_raw = float(player.mBestLapTime)
+        best_lap_time = round(best_lap_raw, 3) if math.isfinite(best_lap_raw) and best_lap_raw > 0.0 else None
+        if telem is not None and math.isfinite(telem.mFuel) and 0.0 <= telem.mFuel <= 300.0:
             fuel_liters = round(float(telem.mFuel), 3)
         else:
             fuel_liters = 0.0
 
-        if telem is not None and 5.0 <= telem.mFuelCapacity <= 250.0:
+        if telem is not None and math.isfinite(telem.mFuelCapacity) and 1.0 <= telem.mFuelCapacity <= 300.0:
             fuel_capacity_liters = round(float(telem.mFuelCapacity), 1)
         else:
             fuel_capacity_liters = 100.0
@@ -1009,20 +1085,31 @@ class TireMonitor:
         curr_wear = {w: raw_wheels[w][0] for w in WHEEL_NAMES}
 
         with self._lock:
-            # Detectar nueva sesión o cambio de auto
-            if (
-                (self._last_lap is not None and completed_laps < self._last_lap)
-                or (vehicle and self._last_vehicle and vehicle != self._last_vehicle)
-            ):
+            # Detectar nueva sesión o cambio de auto real (ignora nombres genéricos/vacíos y mismo mID)
+            real_car_changed = (
+                is_valid_car_name(vehicle)
+                and bool(self._last_vehicle)
+                and vehicle != self._last_vehicle
+                and (self._last_player_id is None or player_id != self._last_player_id)
+                and fuel_liters > 0.0
+            )
+            if (self._last_lap is not None and completed_laps < self._last_lap) or real_car_changed:
                 self._cached_telem_offset = None
                 self._stint_number = 1
                 self._last_lap_was_clean = True
                 self._last_lap_in_pit = False
+                self._fuel_lap_start = fuel_liters if fuel_liters > 0.0 else None
+                self._fuel_lap_records.clear()
+                self._avg_fuel_per_lap_l = None
+                self._fuel_clean_laps_used = 0
+                self._clean_lap_times.clear()
+                self._avg_lap_time_s = None
                 self.reset_stint(curr_wear)
                 self._last_lap = completed_laps
 
-            if vehicle:
+            if is_valid_car_name(vehicle):
                 self._last_vehicle = vehicle
+            self._last_player_id = player_id
 
             # Detectar cambio de neumáticos en boxes (subida de vida > 2% o cambio de compuesto)
             tire_changed = False
@@ -1061,11 +1148,43 @@ class TireMonitor:
                     if self._lap_start_wear[w] is None and curr_wear[w] is not None:
                         self._lap_start_wear[w] = curr_wear[w]
 
-            # Al cruzar línea de meta: registrar desgaste de vuelta limpia
+            # Inicializar o actualizar referencia de combustible (recarga en boxes)
+            if fuel_liters > 0.0:
+                if self._fuel_lap_start is None or fuel_liters > self._fuel_lap_start + 1.0:
+                    self._fuel_lap_start = fuel_liters
+
+            # Al cruzar línea de meta: registrar desgaste y consumo de combustible de vuelta limpia
             if completed_laps > self._last_lap:
                 is_clean_lap = not self._pit_during_lap and not in_pits
                 self._last_lap_was_clean = is_clean_lap
                 self._last_lap_in_pit = self._pit_during_lap or in_pits
+
+                if self._fuel_lap_start is not None and fuel_liters >= 0.0:
+                    fuel_used = round(self._fuel_lap_start - fuel_liters, 3)
+                    self._fuel_lap_start = fuel_liters
+                    self._fuel_lap_records.append(
+                        {
+                            "fuel_used_l": fuel_used if fuel_used > 0.0 else None,
+                            "lap_time_s": last_lap_time if last_lap_time > 0.0 else None,
+                            "is_valid": last_lap_time > 0.0,
+                            "is_in_lap": self._last_lap_in_pit,
+                            "is_out_lap": completed_laps == 1 and self._clean_laps_recorded == 0,
+                            "is_fcy_sc": False,
+                        }
+                    )
+                    fstats = calculate_clean_fuel_consumption(self._fuel_lap_records, window=5)
+                    if fstats["fuel_per_lap_liters"] is not None:
+                        self._avg_fuel_per_lap_l = float(fstats["fuel_per_lap_liters"])
+                        self._fuel_clean_laps_used = int(fstats["clean_laps_used"])
+
+                if is_clean_lap and last_lap_time > 0.0:
+                    self._clean_lap_times.append(last_lap_time)
+                    if len(self._clean_lap_times) > 10:
+                        self._clean_lap_times = self._clean_lap_times[-10:]
+                    self._avg_lap_time_s = round(
+                        sum(self._clean_lap_times) / len(self._clean_lap_times), 3
+                    )
+
                 if is_clean_lap:
                     any_valid_delta = False
                     for w in WHEEL_NAMES:
@@ -1208,6 +1327,15 @@ class TireMonitor:
                 in_pits_ahead=bool(rivals["in_pits_ahead"]),
                 gap_behind_s=rivals["gap_behind_s"],  # type: ignore[arg-type]
                 session_type=session_type,
+                best_lap_time=best_lap_time,
+                session_time_remaining_s=session_time_remaining_s,
+                session_laps_remaining=session_laps_remaining,
+                avg_fuel_per_lap_l=self._avg_fuel_per_lap_l,
+                fuel_clean_laps_used=self._fuel_clean_laps_used,
+                avg_lap_time_s=self._avg_lap_time_s,
+                player_id=player_id,
+                vehicle_class=vehicle_class,
+                has_telemetry=(telem is not None),
             )
             self._latest = snapshot
             return snapshot

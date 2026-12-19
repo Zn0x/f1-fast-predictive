@@ -113,7 +113,11 @@ class TestLMUTelemetryLayoutAndLookup(unittest.TestCase):
         self.assertEqual(rF2VehicleTelemetry._pack_, 4)
 
         self.assertEqual(ctypes.sizeof(rF2Vec3), 24)
-        self.assertEqual(ctypes.sizeof(rF2VehicleScoring), 588)
+        self.assertEqual(ctypes.sizeof(rF2VehicleScoring), 584)
+        self.assertEqual(rF2VehicleScoring.mIsPlayer.offset, 196)
+        self.assertEqual(rF2VehicleScoring.mInPits.offset, 198)
+        self.assertEqual(rF2VehicleScoring.mPlace.offset, 199)
+        self.assertEqual(rF2VehicleScoring.mVehicleClass.offset, 200)
         self.assertEqual(ctypes.sizeof(rF2WheelTelemetry), 260)
         self.assertEqual(ctypes.sizeof(rF2VehicleTelemetry), 1888)
 

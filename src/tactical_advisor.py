@@ -46,13 +46,13 @@ class TacticalVoiceAdvisor:
         cooldown_seconds: float = 90.0,
         cooldown_laps: int = 2,
     ) -> None:
-        self.cooldown_seconds = cooldown_seconds
+        self.cooldown_seconds = max(60.0, float(cooldown_seconds))
         self.cooldown_laps = cooldown_laps
         self._last_ts_by_cat: dict[str, float] = {}
         self._last_lap_by_cat: dict[str, int] = {}
 
-        # Estado de seguimiento vuelta a vuelta
-        self._prev_in_pits_ahead: bool = False
+        # Estado de seguimiento vuelta a vuelta (None hasta observar el primer tick real)
+        self._prev_in_pits_ahead: bool | None = None
         self._prev_gap_ahead: float | None = None
         self._prev_front_temp_c: float | None = None
         self._dirty_air_laps: int = 0
@@ -60,7 +60,7 @@ class TacticalVoiceAdvisor:
     def reset(self) -> None:
         self._last_ts_by_cat.clear()
         self._last_lap_by_cat.clear()
-        self._prev_in_pits_ahead = False
+        self._prev_in_pits_ahead = None
         self._prev_gap_ahead = None
         self._prev_front_temp_c = None
         self._dirty_air_laps = 0
@@ -96,8 +96,9 @@ class TacticalVoiceAdvisor:
         ts = time.monotonic() if now is None else now
         calls: list[TacticalCall] = []
 
-        rival_entered_pits = snap.in_pits_ahead and not self._prev_in_pits_ahead
-        self._prev_in_pits_ahead = snap.in_pits_ahead
+        # Solo disparar en transición estricta False -> True (ignora si ya estaba en boxes en el primer tick)
+        rival_entered_pits = self._prev_in_pits_ahead is False and bool(snap.in_pits_ahead)
+        self._prev_in_pits_ahead = bool(snap.in_pits_ahead)
 
         if rival_entered_pits and self._can_emit("rival_pitted", lap=snap.lap_number, now=ts):
             crit_wear = snap.critical_wear_pct

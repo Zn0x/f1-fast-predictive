@@ -205,3 +205,165 @@ def calculate_fuel_strategy(
         "net_time_gain_saving_stop_s": net_time_gain,
         "recommend_fuel_save": can_save_a_stop and net_time_gain > 0.0,
     }
+
+
+def calculate_recommended_fuel_load(
+    *,
+    fuel_remaining_liters: float,
+    fuel_per_lap_liters: float | None,
+    tank_capacity_liters: float = 100.0,
+    avg_lap_time_sec: float | None = None,
+    session_time_remaining_s: float | None = None,
+    session_laps_remaining: int | None = None,
+    session_type: str = "RACE",
+    qualy_laps: float = 2.5,
+    practice_stint_laps: int = 10,
+    default_stint_laps: int = 15,
+    safety_margin_laps: float = 1.0,
+) -> dict[str, Any]:
+    """
+    Calcula métricas en vivo de combustible para overlay y radio diferenciadas por sesión:
+      - QUALY: `avg_fuel_per_lap * 2.5` (out-lap + vuelta lanzada + 0.5 margen) -> `Qualy (2.5v): XX.X L`
+      - PRACTICE: consumo real + dos referencias rápidas: `Qualy (2.5v)` y `Stint 10v`
+        (o duración restante de sesión si viene en rF2Scoring)
+      - RACE: combustible para terminar la carrera/stint con +1.0 vuelta de margen (`Fuel to finish`)
+    """
+    tank_cap = max(1.0, float(tank_capacity_liters))
+    current_fuel = max(0.0, float(fuel_remaining_liters))
+    margin = max(0.0, float(safety_margin_laps))
+    norm_session = (session_type or "RACE").strip().upper()
+    if norm_session not in ("QUALY", "PRACTICE", "RACE", "WARMUP"):
+        norm_session = "RACE"
+
+    if fuel_per_lap_liters is None or float(fuel_per_lap_liters) <= 0.0:
+        return {
+            "session_type": norm_session,
+            "fuel_per_lap_liters": None,
+            "laps_remaining_in_tank": None,
+            "target_laps": None,
+            "target_laps_with_margin": None,
+            "recommended_total_fuel_liters": None,
+            "fuel_to_add_liters": None,
+            "uncapped_fuel_needed_liters": None,
+            "qualy_fuel_liters": None,
+            "stint_ref_laps": None,
+            "stint_ref_fuel_liters": None,
+            "target_source": "insufficient_data",
+            "safety_margin_laps": margin,
+            "overlay_label": "Cargar: midiendo vueltas limpias...",
+        }
+
+    fpl = float(fuel_per_lap_liters)
+    laps_in_tank = round(current_fuel / fpl, 1)
+    q_laps = max(1.0, float(qualy_laps))
+    qualy_fuel = round(min(tank_cap, q_laps * fpl), 1)
+
+    has_session_laps = session_laps_remaining is not None and 0 < int(session_laps_remaining) < 5000
+    has_session_time = (
+        session_time_remaining_s is not None
+        and float(session_time_remaining_s) > 0.0
+        and avg_lap_time_sec is not None
+        and float(avg_lap_time_sec) > 10.0
+    )
+
+    if norm_session == "QUALY":
+        target_laps_with_margin = round(q_laps, 1)
+        uncapped_needed = round(q_laps * fpl, 1)
+        recommended_total = qualy_fuel
+        fuel_to_add = round(max(0.0, recommended_total - current_fuel), 1)
+        overlay_label = f"Qualy ({q_laps:.1f}v): {recommended_total:.1f} L"
+        return {
+            "session_type": norm_session,
+            "fuel_per_lap_liters": round(fpl, 2),
+            "laps_remaining_in_tank": laps_in_tank,
+            "target_laps": 2,
+            "target_laps_with_margin": target_laps_with_margin,
+            "recommended_total_fuel_liters": recommended_total,
+            "fuel_to_add_liters": fuel_to_add,
+            "uncapped_fuel_needed_liters": uncapped_needed,
+            "qualy_fuel_liters": qualy_fuel,
+            "stint_ref_laps": None,
+            "stint_ref_fuel_liters": None,
+            "target_source": "qualy",
+            "safety_margin_laps": round(max(0.0, q_laps - 2.0), 1),
+            "overlay_label": overlay_label,
+        }
+
+    if norm_session in ("PRACTICE", "WARMUP"):
+        if has_session_laps:
+            stint_laps = int(session_laps_remaining)  # type: ignore[arg-type]
+            stint_laps_with_margin = round(stint_laps + margin, 1)
+            uncapped_needed = round(stint_laps_with_margin * fpl, 1)
+            stint_fuel = round(min(tank_cap, uncapped_needed), 1)
+            stint_label = f"Sesión ({stint_laps}+1v): {stint_fuel:.1f} L"
+            target_source = "session_laps"
+        elif has_session_time:
+            stint_laps = max(1, math.ceil(float(session_time_remaining_s) / float(avg_lap_time_sec)))  # type: ignore[arg-type]
+            stint_laps_with_margin = round(stint_laps + margin, 1)
+            uncapped_needed = round(stint_laps_with_margin * fpl, 1)
+            stint_fuel = round(min(tank_cap, uncapped_needed), 1)
+            stint_label = f"Sesión ({stint_laps}+1v): {stint_fuel:.1f} L"
+            target_source = "session_time"
+        else:
+            stint_laps = max(1, int(practice_stint_laps))
+            stint_laps_with_margin = float(stint_laps)
+            uncapped_needed = round(stint_laps * fpl, 1)
+            stint_fuel = round(min(tank_cap, uncapped_needed), 1)
+            stint_label = f"Stint {stint_laps}v: {stint_fuel:.1f} L"
+            target_source = "practice_stint"
+
+        fuel_to_add = round(max(0.0, stint_fuel - current_fuel), 1)
+        overlay_label = f"Qualy ({q_laps:.1f}v): {qualy_fuel:.1f} L · {stint_label}"
+        return {
+            "session_type": norm_session,
+            "fuel_per_lap_liters": round(fpl, 2),
+            "laps_remaining_in_tank": laps_in_tank,
+            "target_laps": stint_laps,
+            "target_laps_with_margin": stint_laps_with_margin,
+            "recommended_total_fuel_liters": stint_fuel,
+            "fuel_to_add_liters": fuel_to_add,
+            "uncapped_fuel_needed_liters": uncapped_needed,
+            "qualy_fuel_liters": qualy_fuel,
+            "stint_ref_laps": stint_laps,
+            "stint_ref_fuel_liters": stint_fuel,
+            "target_source": target_source,
+            "safety_margin_laps": margin,
+            "overlay_label": overlay_label,
+        }
+
+    # RACE: combustible para terminar la carrera/stint con +1.0 vuelta de margen
+    if has_session_laps:
+        target_laps = int(session_laps_remaining)  # type: ignore[arg-type]
+        target_source = "session_laps"
+    elif has_session_time:
+        target_laps = max(1, math.ceil(float(session_time_remaining_s) / float(avg_lap_time_sec)))  # type: ignore[arg-type]
+        target_source = "session_time"
+    else:
+        target_laps = max(1, int(default_stint_laps))
+        target_source = "standard_stint"
+
+    target_laps_with_margin = round(target_laps + margin, 1)
+    uncapped_needed = round(target_laps_with_margin * fpl, 1)
+    recommended_total = round(min(tank_cap, uncapped_needed), 1)
+    fuel_to_add = round(max(0.0, recommended_total - current_fuel), 1)
+    if fuel_to_add > 0.0:
+        overlay_label = f"Fuel to finish: {recommended_total:.1f} L (+{fuel_to_add:.1f}L)"
+    else:
+        overlay_label = f"Fuel to finish: {recommended_total:.1f} L (OK)"
+
+    return {
+        "session_type": norm_session,
+        "fuel_per_lap_liters": round(fpl, 2),
+        "laps_remaining_in_tank": laps_in_tank,
+        "target_laps": target_laps,
+        "target_laps_with_margin": target_laps_with_margin,
+        "recommended_total_fuel_liters": recommended_total,
+        "fuel_to_add_liters": fuel_to_add,
+        "uncapped_fuel_needed_liters": uncapped_needed,
+        "qualy_fuel_liters": qualy_fuel,
+        "stint_ref_laps": target_laps,
+        "stint_ref_fuel_liters": recommended_total,
+        "target_source": target_source,
+        "safety_margin_laps": margin,
+        "overlay_label": overlay_label,
+    }
