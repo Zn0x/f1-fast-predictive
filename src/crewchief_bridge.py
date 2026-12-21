@@ -115,13 +115,13 @@ def main():
                         )
                         payload = {
                             "lap_number": completed_laps,
-                            "total_laps": 50,
+                            "total_laps": snap.max_laps if snap.max_laps is not None else 50,
                             "lap_time_seconds": round(lap_time, 3),
                             "compound": api_compound,
                             "tyre_life": tyre_life,
                             "stint": current_stint,
-                            "track_temp": 25.0,
-                            "air_temp": 20.0,
+                            "track_temp": snap.track_temp_c if snap.track_temp_c is not None else 25.0,
+                            "air_temp": snap.air_temp_c if snap.air_temp_c is not None else 20.0,
                             "fuel_remaining_liters": round(real_fuel, 2),
                             "fuel_used_liters": fuel_used if fuel_used > 0 else None,
                             "sim": "LMU",
@@ -135,6 +135,7 @@ def main():
                             "gap_ahead": snap.gap_ahead if snap.gap_ahead >= 0 else None,
                             "is_in_lap": snap.last_lap_in_pit or snap.in_pits,
                             "is_out_lap": tyre_life == 1,
+                            "is_fcy_sc": bool(snap.last_lap_had_fcy),
                         }
 
                         res = _post_json_safe(http, f"{API_URL}/lap", payload, timeout=3.0)

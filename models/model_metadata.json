@@ -1,26 +1,97 @@
 {
-  "model_version": "v2",
-  "model_file": "xgb_tyre_degradation_v2.json",
+  "model_version": "v3",
+  "model_file": "xgb_tyre_degradation_v3.json",
+  "target_mode": "incremental",
   "features": [
     "CompoundHardness",
     "TyreLife",
-    "TyreLifeSquared",
-    "FutureTyreLife",
-    "FutureTyreLifeSquared",
     "Stint",
-    "FuelRemainingKg",
     "RaceProgress",
     "TrackTemp",
-    "AirTemp",
+    "TempDelta",
     "ThermalStress",
     "Rolling3LapDelta",
-    "StintDeltaSlope"
+    "StintDeltaSlope",
+    "StintDeltaAccel"
   ],
-  "target": "TargetFutureDelta",
-  "val_gp": "Silverstone",
-  "test_gp": "Monza",
-  "best_iteration": 145,
-  "mae_seconds": 0.3024,
-  "rmse_seconds": 0.3791,
-  "r2": 0.6044
+  "target": "TargetDeltaChange",
+  "best_iteration": 50,
+  "mae_seconds": 0.3047,
+  "rmse_seconds": 0.401,
+  "r2": 0.577,
+  "monza_holdout_mae_seconds": 0.3105,
+  "monza_holdout_r2": 0.6023,
+  "logo_cv": {
+    "gps_evaluated": [
+      "Bahrain",
+      "Barcelona",
+      "Monza",
+      "Silverstone",
+      "Suzuka"
+    ],
+    "overall_mae_increment_s": 0.3047,
+    "overall_rmse_increment_s": 0.401,
+    "overall_r2_increment": 0.1143,
+    "overall_mae_level_s": 0.3047,
+    "overall_rmse_level_s": 0.401,
+    "overall_r2_level": 0.577,
+    "median_best_iteration": 38,
+    "per_gp": {
+      "Bahrain": {
+        "val_gp": "Barcelona",
+        "rows": 770,
+        "best_iteration": 38,
+        "mae_increment_s": 0.2575,
+        "rmse_increment_s": 0.3443,
+        "r2_increment": -0.0323,
+        "mae_level_s": 0.2575,
+        "rmse_level_s": 0.3443,
+        "r2_level": 0.6824
+      },
+      "Barcelona": {
+        "val_gp": "Monza",
+        "rows": 912,
+        "best_iteration": 2,
+        "mae_increment_s": 0.2862,
+        "rmse_increment_s": 0.3822,
+        "r2_increment": 0.0271,
+        "mae_level_s": 0.2862,
+        "rmse_level_s": 0.3822,
+        "r2_level": 0.5426
+      },
+      "Monza": {
+        "val_gp": "Silverstone",
+        "rows": 745,
+        "best_iteration": 397,
+        "mae_increment_s": 0.3105,
+        "rmse_increment_s": 0.3821,
+        "r2_increment": 0.0505,
+        "mae_level_s": 0.3105,
+        "rmse_level_s": 0.3821,
+        "r2_level": 0.6023
+      },
+      "Silverstone": {
+        "val_gp": "Suzuka",
+        "rows": 400,
+        "best_iteration": 96,
+        "mae_increment_s": 0.3277,
+        "rmse_increment_s": 0.4426,
+        "r2_increment": 0.3446,
+        "mae_level_s": 0.3277,
+        "rmse_level_s": 0.4426,
+        "r2_level": 0.3175
+      },
+      "Suzuka": {
+        "val_gp": "Bahrain",
+        "rows": 540,
+        "best_iteration": 23,
+        "mae_increment_s": 0.3781,
+        "rmse_increment_s": 0.4903,
+        "r2_increment": 0.0383,
+        "mae_level_s": 0.3781,
+        "rmse_level_s": 0.4903,
+        "r2_level": 0.4462
+      }
+    }
+  }
 }

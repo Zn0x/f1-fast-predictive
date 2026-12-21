@@ -353,6 +353,12 @@ class TelemetrySnapshot:
     player_id: int | None = None
     vehicle_class: str = ""
     has_telemetry: bool = False
+    track_temp_c: float | None = None
+    air_temp_c: float | None = None
+    session_end_et: float | None = None
+    max_laps: int | None = None
+    is_fcy_or_yellow: bool = False
+    last_lap_had_fcy: bool = False
 
 
 # --- Helpers de normalización y parseo ---
@@ -781,6 +787,8 @@ class TireMonitor:
         self._stint_number: int = 1
         self._last_lap_was_clean: bool = True
         self._last_lap_in_pit: bool = False
+        self._fcy_during_lap: bool = False
+        self._last_lap_had_fcy: bool = False
         self._has_seen_positive_wear: bool = False
         self._last_wear_debug_ts: float = 0.0
         self._logged_offset_probe: bool = False
@@ -865,6 +873,21 @@ class TireMonitor:
                     in_pits_ahead=self._latest.in_pits_ahead,
                     gap_behind_s=self._latest.gap_behind_s,
                     session_type=self._latest.session_type,
+                    best_lap_time=self._latest.best_lap_time,
+                    session_time_remaining_s=self._latest.session_time_remaining_s,
+                    session_laps_remaining=self._latest.session_laps_remaining,
+                    avg_fuel_per_lap_l=self._latest.avg_fuel_per_lap_l,
+                    fuel_clean_laps_used=self._latest.fuel_clean_laps_used,
+                    avg_lap_time_s=self._latest.avg_lap_time_s,
+                    player_id=self._latest.player_id,
+                    vehicle_class=self._latest.vehicle_class,
+                    has_telemetry=self._latest.has_telemetry,
+                    track_temp_c=self._latest.track_temp_c,
+                    air_temp_c=self._latest.air_temp_c,
+                    session_end_et=self._latest.session_end_et,
+                    max_laps=self._latest.max_laps,
+                    is_fcy_or_yellow=self._latest.is_fcy_or_yellow,
+                    last_lap_had_fcy=self._latest.last_lap_had_fcy,
                 )
 
     def reset_stint(self, current_wear: dict[str, float | None] | None = None) -> None:
@@ -893,6 +916,8 @@ class TireMonitor:
             self._stint_number = 1
             self._last_lap_was_clean = True
             self._last_lap_in_pit = False
+            self._fcy_during_lap = False
+            self._last_lap_had_fcy = False
             self._fuel_lap_start = None
             self._fuel_lap_records.clear()
             self._avg_fuel_per_lap_l = None
@@ -987,14 +1012,34 @@ class TireMonitor:
         )
         session_time_remaining_s: float | None = None
         session_laps_remaining: int | None = None
+        session_end_et: float | None = None
+        max_laps: int | None = None
+        track_temp_c: float | None = None
+        air_temp_c: float | None = None
+        is_fcy_or_yellow = False
         if scoring_info is not None:
             cur_et = float(scoring_info.mCurrentET)
             end_et = float(scoring_info.mEndET)
+            if math.isfinite(end_et) and 0.0 < end_et < 1e7:
+                session_end_et = round(end_et, 1)
             if math.isfinite(cur_et) and math.isfinite(end_et) and 0.0 <= cur_et < end_et < 1e7:
                 session_time_remaining_s = round(end_et - cur_et, 1)
-            max_laps = int(scoring_info.mMaxLaps)
-            if 0 < max_laps < 10000 and max_laps >= completed_laps:
-                session_laps_remaining = max_laps - completed_laps
+            raw_max_laps = int(scoring_info.mMaxLaps)
+            if 0 < raw_max_laps < 10000:
+                max_laps = raw_max_laps
+                if raw_max_laps >= completed_laps:
+                    session_laps_remaining = raw_max_laps - completed_laps
+
+            raw_tt = float(scoring_info.mTrackTemp)
+            raw_at = float(scoring_info.mAmbientTemp)
+            if math.isfinite(raw_tt) and -20.0 <= raw_tt <= 100.0 and raw_tt != 0.0:
+                track_temp_c = round(raw_tt, 1)
+            if math.isfinite(raw_at) and -30.0 <= raw_at <= 70.0 and raw_at != 0.0:
+                air_temp_c = round(raw_at, 1)
+
+            # rF2 mYellowFlagState: 1..7 indica FCY / Safety Car / Red Flag activo
+            yellow_state = int(scoring_info.mYellowFlagState)
+            is_fcy_or_yellow = 1 <= yellow_state <= 7
 
         best_lap_raw = float(player.mBestLapTime)
         best_lap_time = round(best_lap_raw, 3) if math.isfinite(best_lap_raw) and best_lap_raw > 0.0 else None
@@ -1098,6 +1143,8 @@ class TireMonitor:
                 self._stint_number = 1
                 self._last_lap_was_clean = True
                 self._last_lap_in_pit = False
+                self._fcy_during_lap = False
+                self._last_lap_had_fcy = False
                 self._fuel_lap_start = fuel_liters if fuel_liters > 0.0 else None
                 self._fuel_lap_records.clear()
                 self._avg_fuel_per_lap_l = None
@@ -1137,6 +1184,8 @@ class TireMonitor:
 
             if in_pits:
                 self._pit_during_lap = True
+            if is_fcy_or_yellow:
+                self._fcy_during_lap = True
 
             # Inicializar base de vuelta si es la primera lectura válida
             if self._last_lap is None:
@@ -1153,11 +1202,13 @@ class TireMonitor:
                 if self._fuel_lap_start is None or fuel_liters > self._fuel_lap_start + 1.0:
                     self._fuel_lap_start = fuel_liters
 
-            # Al cruzar línea de meta: registrar desgaste y consumo de combustible de vuelta limpia
+            # Al cruzar línea de meta: registrar desgaste y consumo de combustible de vuelta limpia (sin pits ni FCY/SC)
             if completed_laps > self._last_lap:
-                is_clean_lap = not self._pit_during_lap and not in_pits
+                lap_had_fcy = self._fcy_during_lap or is_fcy_or_yellow
+                is_clean_lap = not self._pit_during_lap and not in_pits and not lap_had_fcy
                 self._last_lap_was_clean = is_clean_lap
                 self._last_lap_in_pit = self._pit_during_lap or in_pits
+                self._last_lap_had_fcy = lap_had_fcy
 
                 if self._fuel_lap_start is not None and fuel_liters >= 0.0:
                     fuel_used = round(self._fuel_lap_start - fuel_liters, 3)
@@ -1169,7 +1220,7 @@ class TireMonitor:
                             "is_valid": last_lap_time > 0.0,
                             "is_in_lap": self._last_lap_in_pit,
                             "is_out_lap": completed_laps == 1 and self._clean_laps_recorded == 0,
-                            "is_fcy_sc": False,
+                            "is_fcy_sc": lap_had_fcy,
                         }
                     )
                     fstats = calculate_clean_fuel_consumption(self._fuel_lap_records, window=5)
@@ -1206,6 +1257,7 @@ class TireMonitor:
 
                 self._last_lap = completed_laps
                 self._pit_during_lap = in_pits
+                self._fcy_during_lap = is_fcy_or_yellow
                 self._lap_start_wear = dict(curr_wear)
 
             for w in WHEEL_NAMES:
@@ -1336,6 +1388,12 @@ class TireMonitor:
                 player_id=player_id,
                 vehicle_class=vehicle_class,
                 has_telemetry=(telem is not None),
+                track_temp_c=track_temp_c,
+                air_temp_c=air_temp_c,
+                session_end_et=session_end_et,
+                max_laps=max_laps,
+                is_fcy_or_yellow=is_fcy_or_yellow,
+                last_lap_had_fcy=self._last_lap_had_fcy,
             )
             self._latest = snapshot
             return snapshot

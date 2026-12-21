@@ -479,16 +479,19 @@ def build_valid_lap_payload(
         else (current_car if is_valid_car_name(current_car) else "Unknown")
     )
     track_name = (snap.track_name or current_track or "Unknown").strip() or "Unknown"
+    _, resolved_total_laps = resolve_race_duration(snap, avg_lap_time_s=lap_time)
+    track_temp = snap.track_temp_c if snap.track_temp_c is not None else 25.0
+    air_temp = snap.air_temp_c if snap.air_temp_c is not None else 20.0
 
     return {
         "lap_number": int(completed_laps),
-        "total_laps": 50,
+        "total_laps": resolved_total_laps,
         "lap_time_seconds": round(float(lap_time), 3),
         "compound": api_compound,
         "tyre_life": int(tyre_life),
         "stint": int(current_stint),
-        "track_temp": 25.0,
-        "air_temp": 20.0,
+        "track_temp": track_temp,
+        "air_temp": air_temp,
         "fuel_remaining_liters": round(float(real_fuel), 2),
         "fuel_used_liters": _clean_opt_float(fuel_used_this_lap, min_val=0.0, strict_min=True),
         "trim_n": TRIM_EXTREME_LAPS,
@@ -513,8 +516,43 @@ def build_valid_lap_payload(
         "is_valid": True,
         "is_in_lap": bool(is_pit_lap),
         "is_out_lap": bool(tyre_life == 1),
-        "is_fcy_sc": False,
+        "is_fcy_sc": bool(snap.last_lap_had_fcy),
     }
+
+
+def resolve_race_duration(
+    snap: TelemetrySnapshot,
+    *,
+    avg_lap_time_s: float | None = None,
+    fallback_minutes: int = 45,
+    fallback_laps: int = 50,
+) -> tuple[int, int]:
+    """
+    Determina (race_minutes, total_laps) reales desde rF2ScoringInfo (mMaxLaps / mEndET),
+    evitando hardcodes de 45 min / 50 vueltas cuando LMU reporta la duración real.
+    """
+    lap_s = avg_lap_time_s if (avg_lap_time_s is not None and avg_lap_time_s > 10.0) else (
+        snap.avg_lap_time_s if (snap.avg_lap_time_s is not None and snap.avg_lap_time_s > 10.0) else None
+    )
+
+    if snap.max_laps is not None and 1 <= snap.max_laps < 10000:
+        total_laps = int(snap.max_laps)
+        race_minutes = (
+            max(1, int(round((total_laps * lap_s) / 60.0)))
+            if lap_s is not None
+            else fallback_minutes
+        )
+        return race_minutes, total_laps
+
+    if snap.session_end_et is not None and snap.session_end_et > 60.0:
+        race_minutes = max(1, int(round(snap.session_end_et / 60.0)))
+        if lap_s is not None:
+            est_total_laps = max(snap.lap_number + 1, int(math.ceil(snap.session_end_et / lap_s)))
+        else:
+            est_total_laps = max(snap.lap_number + 1, fallback_laps)
+        return race_minutes, est_total_laps
+
+    return fallback_minutes, max(snap.lap_number + 1, fallback_laps)
 
 
 def _safe_get(
@@ -926,7 +964,7 @@ def run_lmu_session(
             "track_name": current_track,
             "car_name": current_car or "Unknown",
             "compound": snap.compound if snap else "Medium",
-            "track_temp": 25.0,
+            "track_temp": snap.track_temp_c if (snap and snap.track_temp_c is not None) else 25.0,
         },
         timeout=2.0,
     )
@@ -1031,7 +1069,7 @@ def run_lmu_session(
                             "track_name": current_track,
                             "car_name": current_car or "Unknown",
                             "compound": snap.compound,
-                            "track_temp": 25.0,
+                            "track_temp": snap.track_temp_c if snap.track_temp_c is not None else 25.0,
                         },
                         timeout=2.0,
                     )
@@ -1151,6 +1189,7 @@ def run_lmu_session(
                     lap_start_fuel = real_fuel
 
                     is_pit_lap = snap.last_lap_in_pit or snap.in_pits
+                    is_fcy_lap = bool(snap.last_lap_had_fcy)
                     fuel_lap_records.append(
                         {
                             "fuel_used_l": fuel_used_this_lap if fuel_used_this_lap > 0 else None,
@@ -1158,7 +1197,7 @@ def run_lmu_session(
                             "is_valid": lap_time > 0,
                             "is_in_lap": is_pit_lap,
                             "is_out_lap": tyre_life == 1,
-                            "is_fcy_sc": False,
+                            "is_fcy_sc": is_fcy_lap,
                         }
                     )
                     fuel_stats = calculate_clean_fuel_consumption(fuel_lap_records, window=5)
@@ -1217,8 +1256,8 @@ def run_lmu_session(
                             f"{decision}{f' | {detail}' if detail else ''}"
                         )
 
-                        # Guardar vueltas limpias (descarta pit-laps y vueltas > 8% más lentas que la mejor)
-                        is_clean_pace_lap = not is_pit_lap and (
+                        # Guardar vueltas limpias (descarta pit-laps, FCY/SC y vueltas > 8% más lentas que la mejor)
+                        is_clean_pace_lap = not is_pit_lap and not is_fcy_lap and (
                             not clean_lap_times or lap_time <= min(clean_lap_times) * 1.08
                         )
                         if is_clean_pace_lap:
@@ -1288,15 +1327,24 @@ def run_lmu_session(
                                 clean_lap_times, trim_n=TRIM_EXTREME_LAPS
                             )
                             avg_pace = trimmed_stats["average_lap_time"]
+                            real_race_minutes, real_total_laps = resolve_race_duration(
+                                snap,
+                                avg_lap_time_s=avg_pace,
+                                fallback_minutes=target_race_minutes,
+                            )
+                            fuel_plan_params: dict[str, Any] = {
+                                "avg_lap_time": avg_pace,
+                                "fuel_per_lap": avg_fuel_per_lap,
+                                "race_minutes": real_race_minutes,
+                                "tank_capacity": snap.fuel_capacity_liters,
+                            }
+                            if snap.max_laps is not None and 1 <= snap.max_laps < 10000:
+                                fuel_plan_params["total_laps"] = real_total_laps
+
                             plan = _safe_get(
                                 http,
                                 f"{API_URL}/fuel-plan",
-                                params={
-                                    "avg_lap_time": avg_pace,
-                                    "fuel_per_lap": avg_fuel_per_lap,
-                                    "race_minutes": target_race_minutes,
-                                    "tank_capacity": snap.fuel_capacity_liters,
-                                },
+                                params=fuel_plan_params,
                                 timeout=3.0,
                             )
 
@@ -1314,12 +1362,12 @@ def run_lmu_session(
                                     f"[Fuel Plan REAL] Consumo limpio (5v): {avg_fuel_per_lap:.2f}L/v | "
                                     f"Tanque: {snap.fuel_capacity_liters:.0f}L | "
                                     f"Ritmo recortado: {avg_pace:.2f}s | "
-                                    f"Qualy: {q_fuel}L | Carrera ({target_race_minutes}m / {r_laps}v): {r_fuel}L ({stops_txt})"
+                                    f"Qualy: {q_fuel}L | Carrera ({real_race_minutes}m / {r_laps}v): {r_fuel}L ({stops_txt})"
                                 )
                                 speak(
                                     f"Consumo real medido en {avg_fuel_per_lap:.2f} litros por vuelta. "
                                     f"Ritmo promedio recortado en {avg_pace:.1f} segundos. "
-                                    f"Para Qualy cargá {q_fuel} litros. Para carrera de {target_race_minutes} minutos "
+                                    f"Para Qualy cargá {q_fuel} litros. Para carrera de {real_race_minutes} minutos "
                                     f"necesitás {r_fuel} litros, {stops_txt}.",
                                     priority=VOICE_PRIORITY_NORMAL,
                                     event_type="fuel_plan",
@@ -1327,7 +1375,7 @@ def run_lmu_session(
                                         "fuel_per_lap_l": round(avg_fuel_per_lap, 2),
                                         "avg_pace_s": round(avg_pace, 1),
                                         "qualy_fuel_l": q_fuel,
-                                        "race_minutes": target_race_minutes,
+                                        "race_minutes": real_race_minutes,
                                         "race_fuel_l": r_fuel,
                                         "pit_stops": stops,
                                     },

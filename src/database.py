@@ -458,3 +458,199 @@ class TelemetryDB:
             "temp_by_wheel": temp_by_wheel,
             "sector_deltas": sector_deltas,
         }
+
+    def list_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Lista sesiones registradas con cantidad de vueltas y mejor vuelta válida."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    s.id AS session_id,
+                    s.sim,
+                    s.track_name,
+                    s.car_name,
+                    s.compound,
+                    s.track_temp,
+                    s.started_at,
+                    COUNT(l.id) AS total_laps,
+                    SUM(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.lap_time_s > 0 THEN 1 ELSE 0 END
+                    ) AS valid_laps,
+                    MIN(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.lap_time_s > 0 THEN l.lap_time_s END
+                    ) AS best_lap_s
+                FROM sessions s
+                LEFT JOIN laps l ON l.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.id DESC
+                LIMIT ?;
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            result.append(
+                {
+                    "session_id": int(r["session_id"]),
+                    "sim": r["sim"],
+                    "track_name": r["track_name"],
+                    "car_name": r["car_name"],
+                    "compound": r["compound"],
+                    "track_temp": round(float(r["track_temp"]), 1) if r["track_temp"] is not None else None,
+                    "started_at": r["started_at"],
+                    "total_laps": int(r["total_laps"] or 0),
+                    "valid_laps": int(r["valid_laps"] or 0),
+                    "best_lap_s": round(float(r["best_lap_s"]), 3) if r["best_lap_s"] is not None else None,
+                }
+            )
+        return result
+
+    def get_laps_export_rows(
+        self,
+        *,
+        track_name: str | None = None,
+        car_name: str | None = None,
+        session_id: int | None = None,
+        valid_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Devuelve todas las vueltas unidas con su sesión (listas para dashboard, CSV y XLSX)."""
+        where_clauses = ["l.lap_time_s > 0"]
+        params: list[Any] = []
+        if track_name and track_name.strip():
+            where_clauses.append("LOWER(s.track_name) = LOWER(?)")
+            params.append(track_name.strip())
+        if car_name and car_name.strip():
+            where_clauses.append("LOWER(s.car_name) = LOWER(?)")
+            params.append(car_name.strip())
+        if session_id is not None:
+            where_clauses.append("l.session_id = ?")
+            params.append(int(session_id))
+        if valid_only:
+            where_clauses.append("l.is_valid = 1 AND l.is_in_lap = 0 AND l.is_out_lap = 0 AND l.is_fcy_sc = 0")
+
+        where_sql = " AND ".join(where_clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    l.id AS lap_id,
+                    l.session_id,
+                    s.sim,
+                    s.track_name,
+                    s.car_name,
+                    s.compound,
+                    s.track_temp,
+                    s.started_at AS session_started_at,
+                    l.lap_number,
+                    l.lap_time_s,
+                    l.s1_s,
+                    l.s2_s,
+                    l.s3_s,
+                    l.fuel_used_l,
+                    l.tyre_wear_avg,
+                    l.fl_wear_pct,
+                    l.fr_wear_pct,
+                    l.rl_wear_pct,
+                    l.rr_wear_pct,
+                    l.fl_temp_c,
+                    l.fr_temp_c,
+                    l.rl_temp_c,
+                    l.rr_temp_c,
+                    l.is_valid,
+                    l.is_in_lap,
+                    l.is_out_lap,
+                    l.is_fcy_sc,
+                    l.created_at
+                FROM laps l
+                JOIN sessions s ON s.id = l.session_id
+                WHERE {where_sql}
+                ORDER BY l.session_id ASC, l.lap_number ASC, l.id ASC;
+                """,
+                params,
+            ).fetchall()
+
+        return [dict(r) for r in rows]
+
+    def get_track_car_summary_rows(self) -> list[dict[str, Any]]:
+        """Resumen agregado por (track_name, car_name) ideal para Power BI y Looker Studio."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    s.track_name,
+                    s.car_name,
+                    COUNT(l.id) AS total_laps,
+                    SUM(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.lap_time_s > 0 THEN 1 ELSE 0 END
+                    ) AS valid_laps,
+                    MIN(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.lap_time_s > 0 THEN l.lap_time_s END
+                    ) AS pb_lap_s,
+                    MIN(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.s1_s > 0 THEN l.s1_s END
+                    ) AS best_s1_s,
+                    MIN(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.s2_s > 0 THEN l.s2_s END
+                    ) AS best_s2_s,
+                    MIN(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.s3_s > 0 THEN l.s3_s END
+                    ) AS best_s3_s,
+                    AVG(
+                        CASE WHEN l.is_valid = 1 AND l.is_in_lap = 0
+                             AND l.is_out_lap = 0 AND l.is_fcy_sc = 0
+                             AND l.fuel_used_l > 0 THEN l.fuel_used_l END
+                    ) AS avg_fuel_used_l,
+                    AVG(l.fl_wear_pct) AS avg_fl_wear_pct,
+                    AVG(l.fr_wear_pct) AS avg_fr_wear_pct,
+                    AVG(l.rl_wear_pct) AS avg_rl_wear_pct,
+                    AVG(l.rr_wear_pct) AS avg_rr_wear_pct
+                FROM laps l
+                JOIN sessions s ON s.id = l.session_id
+                GROUP BY s.track_name, s.car_name
+                ORDER BY s.track_name ASC, s.car_name ASC;
+                """
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            s1 = round(float(r["best_s1_s"]), 3) if r["best_s1_s"] is not None else None
+            s2 = round(float(r["best_s2_s"]), 3) if r["best_s2_s"] is not None else None
+            s3 = round(float(r["best_s3_s"]), 3) if r["best_s3_s"] is not None else None
+            pb = round(float(r["pb_lap_s"]), 3) if r["pb_lap_s"] is not None else None
+            theo = round(s1 + s2 + s3, 3) if (s1 is not None and s2 is not None and s3 is not None) else None
+            pot = round(max(0.0, pb - theo), 3) if (pb is not None and theo is not None) else None
+            out.append(
+                {
+                    "track_name": r["track_name"],
+                    "car_name": r["car_name"],
+                    "total_laps": int(r["total_laps"] or 0),
+                    "valid_laps": int(r["valid_laps"] or 0),
+                    "pb_lap_s": pb,
+                    "best_s1_s": s1,
+                    "best_s2_s": s2,
+                    "best_s3_s": s3,
+                    "theoretical_best_s": theo,
+                    "potential_gain_s": pot,
+                    "avg_fuel_used_l": round(float(r["avg_fuel_used_l"]), 3) if r["avg_fuel_used_l"] is not None else None,
+                    "avg_fl_wear_pct": round(float(r["avg_fl_wear_pct"]), 1) if r["avg_fl_wear_pct"] is not None else None,
+                    "avg_fr_wear_pct": round(float(r["avg_fr_wear_pct"]), 1) if r["avg_fr_wear_pct"] is not None else None,
+                    "avg_rl_wear_pct": round(float(r["avg_rl_wear_pct"]), 1) if r["avg_rl_wear_pct"] is not None else None,
+                    "avg_rr_wear_pct": round(float(r["avg_rr_wear_pct"]), 1) if r["avg_rr_wear_pct"] is not None else None,
+                }
+            )
+        return out

@@ -3,5 +3,9 @@ __pycache__/
 *.pyc
 data/raw/
 data/processed/
+data/exports/
+data/telemetry.db
+data/telemetry.db-wal
+data/telemetry.db-shm
 .env
 .vscode/

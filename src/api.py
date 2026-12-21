@@ -6,10 +6,13 @@ import threading
 from typing import Any
 
 from fastapi import FastAPI, Query
+from fastapi.responses import HTMLResponse, Response
 import numpy as np
 from pydantic import BaseModel, Field
 
+from src.dashboard import render_dashboard_html
 from src.database import DEFAULT_DB_PATH, TelemetryDB
+from src.export_data import export_to_csv_bytes, export_to_xlsx_bytes
 from src.fuelcalculator import (
     calculate_clean_fuel_consumption,
     calculate_fuel_strategy,
@@ -128,6 +131,116 @@ def health_check():
         "model_loaded": model is not None,
         "db_path": str(telemetry_db.db_path),
     }
+
+
+@app.get("/sessions")
+def list_recorded_sessions(limit: int = Query(default=100, ge=1, le=500)):
+    """Lista las sesiones almacenadas en SQLite con conteo de vueltas y mejor tiempo."""
+    with session_lock:
+        return {"sessions": telemetry_db.list_sessions(limit=limit)}
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def get_dashboard_page():
+    """Sirve el dashboard web post-tanda sobre data/telemetry.db."""
+    return HTMLResponse(content=render_dashboard_html())
+
+
+@app.get("/dashboard/data")
+def get_dashboard_data(
+    session_id: int | None = Query(default=None, ge=1),
+    track_name: str | None = None,
+    car_name: str | None = None,
+    session_mode: str = Query(default="RACE"),
+):
+    """Devuelve sesiones, vueltas, deltas por sector y setup recomendado para el dashboard."""
+    with session_lock:
+        sessions = telemetry_db.list_sessions(limit=100)
+        selected_session = None
+        if session_id is not None:
+            selected_session = next((s for s in sessions if s["session_id"] == session_id), None)
+        elif sessions:
+            selected_session = sessions[0]
+
+        sel_track = track_name or (selected_session["track_name"] if selected_session else "Unknown")
+        sel_car = car_name or (selected_session["car_name"] if selected_session else None)
+        sel_sid = selected_session["session_id"] if (selected_session and track_name is None) else session_id
+
+        laps = telemetry_db.get_laps_export_rows(
+            track_name=sel_track if sel_sid is None and sel_track != "Unknown" else None,
+            car_name=sel_car if sel_sid is None else None,
+            session_id=sel_sid,
+        )
+        setup_summary = telemetry_db.get_setup_telemetry_summary(
+            track_name=sel_track,
+            car_name=sel_car,
+            session_id=sel_sid,
+        )
+        setup_advice = generate_setup_advice(
+            track_name=sel_track,
+            car_name=sel_car,
+            wear_by_wheel=setup_summary["wear_by_wheel"],
+            temp_by_wheel=setup_summary["temp_by_wheel"],
+            fuel_used_per_lap_l=setup_summary["avg_fuel_used_l"],
+            sector_deltas=setup_summary["sector_deltas"],
+            laps_analyzed=setup_summary["laps_analyzed"],
+            session_mode=session_mode,
+        )
+        return {
+            "sessions": sessions,
+            "selected_session_id": sel_sid,
+            "selected_track": sel_track,
+            "selected_car": sel_car,
+            "laps": laps,
+            "sector_deltas": setup_summary["sector_deltas"],
+            "setup_advice": setup_advice,
+        }
+
+
+@app.get("/export/csv")
+def download_csv_export(
+    track_name: str | None = None,
+    car_name: str | None = None,
+    session_id: int | None = Query(default=None, ge=1),
+    valid_only: bool = False,
+):
+    """Descarga las vueltas y deltas enriquecidos en formato CSV (UTF-8 BOM) para SQL / Power BI / Looker Studio."""
+    with session_lock:
+        payload = export_to_csv_bytes(
+            telemetry_db,
+            track_name=track_name,
+            car_name=car_name,
+            session_id=session_id,
+            valid_only=valid_only,
+        )
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="telemetry_laps.csv"'},
+    )
+
+
+@app.get("/export/xlsx")
+def download_xlsx_export(
+    track_name: str | None = None,
+    car_name: str | None = None,
+    session_id: int | None = Query(default=None, ge=1),
+    valid_only: bool = False,
+):
+    """Descarga un libro Excel (.xlsx) con 3 hojas (Laps_Fact, Sessions_Dim, Track_Car_Summary) para Power BI / Looker Studio."""
+    with session_lock:
+        payload = export_to_xlsx_bytes(
+            telemetry_db,
+            track_name=track_name,
+            car_name=car_name,
+            session_id=session_id,
+            valid_only=valid_only,
+        )
+    return Response(
+        content=payload,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="telemetry_report.xlsx"'},
+    )
 
 
 @app.get("/pace-summary")

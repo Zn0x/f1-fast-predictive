@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any
 import pandas as pd
 import xgboost as xgb
 
 
-# Las mismas 13 columnas exactas que usó train.py (el orden importa para XGBoost)
-FEATURES = [
+# Columnas v3 (sin copias monótonas redundantes ni leakage) y fallback v2
+FEATURES_V3 = [
+    "CompoundHardness",
+    "TyreLife",
+    "Stint",
+    "RaceProgress",
+    "TrackTemp",
+    "TempDelta",
+    "ThermalStress",
+    "Rolling3LapDelta",
+    "StintDeltaSlope",
+    "StintDeltaAccel",
+]
+
+FEATURES_V2 = [
     "CompoundHardness",
     "TyreLife",
     "TyreLifeSquared",
@@ -23,6 +38,8 @@ FEATURES = [
     "Rolling3LapDelta",
     "StintDeltaSlope",
 ]
+
+FEATURES = FEATURES_V3
 
 COMPOUND_MAP = {"SOFT": 1, "MEDIUM": 2, "HARD": 3}
 
@@ -56,10 +73,43 @@ def normalize_dry_compound(compound: str) -> tuple[str, int, bool]:
     return "MEDIUM", 2, True
 
 
-def load_trained_model(model_path: str = "models/xgb_tyre_degradation_v2.json") -> xgb.XGBRegressor:
-    """Carga el modelo XGBoost entrenado desde disco."""
+def load_trained_model(model_path: str | None = None) -> xgb.XGBRegressor:
+    """
+    Carga el modelo XGBoost entrenado desde disco.
+    Por defecto lee models/model_metadata.json (priorizando v3 incremental, con fallback a v2).
+    """
+    meta_path = os.path.join("models", "model_metadata.json")
+    feature_names = FEATURES_V2
+    target_mode = "absolute"
+    resolved_path = model_path
+
+    if resolved_path is None:
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            candidate = os.path.join("models", meta.get("model_file", "xgb_tyre_degradation_v3.json"))
+            if os.path.exists(candidate):
+                resolved_path = candidate
+                feature_names = list(meta.get("features", FEATURES_V3))
+                target_mode = str(meta.get("target_mode", "absolute"))
+        if resolved_path is None:
+            v3_default = os.path.join("models", "xgb_tyre_degradation_v3.json")
+            if os.path.exists(v3_default):
+                resolved_path = v3_default
+                feature_names = FEATURES_V3
+                target_mode = "incremental"
+            else:
+                resolved_path = os.path.join("models", "xgb_tyre_degradation_v2.json")
+                feature_names = FEATURES_V2
+                target_mode = "absolute"
+    elif "v3" in os.path.basename(resolved_path):
+        feature_names = FEATURES_V3
+        target_mode = "incremental"
+
     model = xgb.XGBRegressor()
-    model.load_model(model_path)
+    model.load_model(resolved_path)
+    setattr(model, "_feature_names", feature_names)
+    setattr(model, "_target_mode", target_mode)
     return model
 
 
@@ -67,10 +117,15 @@ def predict_future_delta(model: xgb.XGBRegressor, telemetry_state: dict[str, Any
     """
     Recibe el estado actual del auto en pista y predice cuántos segundos
     por vuelta va a perder respecto al ritmo base dentro de 3 vueltas.
+    Si el modelo es v3 (incremental), suma el incremento predicho al Rolling3LapDelta actual.
     """
-    input_df = pd.DataFrame([telemetry_state])[FEATURES]
-    prediction = model.predict(input_df)[0]
-    return float(prediction)
+    feature_names = getattr(model, "_feature_names", FEATURES_V2)
+    target_mode = getattr(model, "_target_mode", "absolute")
+    input_df = pd.DataFrame([telemetry_state])[feature_names]
+    raw_pred = float(model.predict(input_df)[0])
+    if target_mode == "incremental":
+        return float(telemetry_state["Rolling3LapDelta"]) + raw_pred
+    return raw_pred
 
 
 def project_stint_time_loss(
@@ -393,9 +448,11 @@ def evaluate_pit_strategy(
         "RaceProgress": race_progress,
         "TrackTemp": track_temp,
         "AirTemp": air_temp,
+        "TempDelta": track_temp - air_temp,
         "ThermalStress": (track_temp * tyre_life) / hardness,
         "Rolling3LapDelta": rolling_3lap_delta,
         "StintDeltaSlope": stint_slope,
+        "StintDeltaAccel": stint_acceleration,
     }
 
     predicted_delta_plus3 = predict_future_delta(model, state)
