@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from src.fuelcalculator import calculate_clean_fuel_consumption
+from src.minisector_analyzer import MiniSectorAnalyzer
 
 
 # --- Constantes de memoria compartida LMU_Data ---
@@ -359,6 +360,16 @@ class TelemetrySnapshot:
     max_laps: int | None = None
     is_fcy_or_yellow: bool = False
     last_lap_had_fcy: bool = False
+    last_lap_minisectors: tuple[dict[str, object], ...] = ()
+    worst_minisector_vs_rival: dict[str, object] | None = None
+    rain_intensity: float = 0.0
+    dark_cloud: float = 0.0
+    track_wetness: float = 0.0
+    track_condition: str = "SECA"
+    brake_temp_max_c: float | None = None
+    last_lap_coasting_pct: float | None = None
+    last_lap_full_throttle_pct: float | None = None
+    last_lap_max_brake_temp_c: float | None = None
 
 
 # --- Helpers de normalización y parseo ---
@@ -463,6 +474,13 @@ def find_scoring_info(
     return None, None
 
 
+def _speed_kmh_from_vec(vec: rF2Vec3) -> float:
+    vx, vy, vz = float(vec.x), float(vec.y), float(vec.z)
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+        return 0.0
+    return round(math.sqrt(vx * vx + vy * vy + vz * vz) * 3.6, 1)
+
+
 def _clean_cstr(raw_bytes: bytes) -> str:
     return raw_bytes.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
 
@@ -543,11 +561,15 @@ def find_class_rivals(raw: bytes, player: rF2VehicleScoring) -> dict[str, object
                 gap_behind_s = round(diff_b, 3)
 
     return {
+        "rival_ahead_id": int(rival_ahead.mID) if rival_ahead is not None else None,
         "rival_ahead_name": rival_ahead_name,
         "gap_ahead_s": gap_ahead_s,
         "last_lap_ahead_s": last_lap_ahead_s,
         "sector_delta_ahead": sector_delta_ahead,
         "in_pits_ahead": in_pits_ahead,
+        "rival_lap_dist_m": float(rival_ahead.mLapDist) if rival_ahead is not None else None,
+        "rival_time_into_lap_s": float(rival_ahead.mTimeIntoLap) if rival_ahead is not None else None,
+        "rival_speed_kmh": _speed_kmh_from_vec(rival_ahead.mLocalVel) if rival_ahead is not None else None,
         "gap_behind_s": gap_behind_s,
     }
 
@@ -690,6 +712,20 @@ def _kelvin_to_celsius(val_k: float) -> float | None:
     return None
 
 
+def _brake_kelvin_to_celsius(val_k: float) -> float | None:
+    if math.isfinite(val_k) and 250.0 <= val_k <= 1800.0:
+        return round(val_k - 273.15, 1)
+    return None
+
+
+def classify_track_condition(track_wetness: float, rain_intensity: float) -> str:
+    if track_wetness >= 0.35 or rain_intensity >= 0.45:
+        return "MOJADA"
+    if track_wetness >= 0.12 or rain_intensity >= 0.08:
+        return "HÚMEDA"
+    return "SECA"
+
+
 def _extract_wheel_temp_c(wheel: rF2WheelTelemetry) -> float | None:
     surface_temps = [
         c for k in wheel.mTemperature if (c := _kelvin_to_celsius(k)) is not None
@@ -790,6 +826,16 @@ class TireMonitor:
         self._fcy_during_lap: bool = False
         self._last_lap_had_fcy: bool = False
         self._has_seen_positive_wear: bool = False
+        self._minisector_analyzer = MiniSectorAnalyzer(num_sectors=12)
+        self._last_lap_minisectors: tuple[dict[str, object], ...] = ()
+        self._worst_minisector_vs_rival: dict[str, object] | None = None
+        self._lap_drive_samples: int = 0
+        self._lap_coasting_samples: int = 0
+        self._lap_full_throttle_samples: int = 0
+        self._lap_max_brake_temp_c: float | None = None
+        self._last_lap_coasting_pct: float | None = None
+        self._last_lap_full_throttle_pct: float | None = None
+        self._last_lap_max_brake_temp_c: float | None = None
         self._last_wear_debug_ts: float = 0.0
         self._logged_offset_probe: bool = False
         self._debug_wear: bool = os.environ.get("LMU_DEBUG_WEAR", "").strip() in ("1", "true", "True")
@@ -888,6 +934,16 @@ class TireMonitor:
                     max_laps=self._latest.max_laps,
                     is_fcy_or_yellow=self._latest.is_fcy_or_yellow,
                     last_lap_had_fcy=self._latest.last_lap_had_fcy,
+                    last_lap_minisectors=self._latest.last_lap_minisectors,
+                    worst_minisector_vs_rival=self._latest.worst_minisector_vs_rival,
+                    rain_intensity=self._latest.rain_intensity,
+                    dark_cloud=self._latest.dark_cloud,
+                    track_wetness=self._latest.track_wetness,
+                    track_condition=self._latest.track_condition,
+                    brake_temp_max_c=self._latest.brake_temp_max_c,
+                    last_lap_coasting_pct=self._latest.last_lap_coasting_pct,
+                    last_lap_full_throttle_pct=self._latest.last_lap_full_throttle_pct,
+                    last_lap_max_brake_temp_c=self._latest.last_lap_max_brake_temp_c,
                 )
 
     def reset_stint(self, current_wear: dict[str, float | None] | None = None) -> None:
@@ -918,6 +974,16 @@ class TireMonitor:
             self._last_lap_in_pit = False
             self._fcy_during_lap = False
             self._last_lap_had_fcy = False
+            self._minisector_analyzer.reset()
+            self._last_lap_minisectors = ()
+            self._worst_minisector_vs_rival = None
+            self._lap_drive_samples = 0
+            self._lap_coasting_samples = 0
+            self._lap_full_throttle_samples = 0
+            self._lap_max_brake_temp_c = None
+            self._last_lap_coasting_pct = None
+            self._last_lap_full_throttle_pct = None
+            self._last_lap_max_brake_temp_c = None
             self._fuel_lap_start = None
             self._fuel_lap_records.clear()
             self._avg_fuel_per_lap_l = None
@@ -1017,6 +1083,9 @@ class TireMonitor:
         track_temp_c: float | None = None
         air_temp_c: float | None = None
         is_fcy_or_yellow = False
+        rain_intensity = 0.0
+        dark_cloud = 0.0
+        track_wetness = 0.0
         if scoring_info is not None:
             cur_et = float(scoring_info.mCurrentET)
             end_et = float(scoring_info.mEndET)
@@ -1037,9 +1106,20 @@ class TireMonitor:
             if math.isfinite(raw_at) and -30.0 <= raw_at <= 70.0 and raw_at != 0.0:
                 air_temp_c = round(raw_at, 1)
 
+            raw_rain = float(scoring_info.mRaining)
+            raw_cloud = float(scoring_info.mDarkCloud)
+            raw_wet = float(scoring_info.mAvgPathWetness)
+            if math.isfinite(raw_rain) and 0.0 <= raw_rain <= 1.0:
+                rain_intensity = round(raw_rain, 3)
+            if math.isfinite(raw_cloud) and 0.0 <= raw_cloud <= 1.0:
+                dark_cloud = round(raw_cloud, 3)
+            if math.isfinite(raw_wet) and 0.0 <= raw_wet <= 1.0:
+                track_wetness = round(raw_wet, 3)
+
             # rF2 mYellowFlagState: 1..7 indica FCY / Safety Car / Red Flag activo
             yellow_state = int(scoring_info.mYellowFlagState)
             is_fcy_or_yellow = 1 <= yellow_state <= 7
+        track_condition = classify_track_condition(track_wetness, rain_intensity)
 
         best_lap_raw = float(player.mBestLapTime)
         best_lap_time = round(best_lap_raw, 3) if math.isfinite(best_lap_raw) and best_lap_raw > 0.0 else None
@@ -1053,7 +1133,25 @@ class TireMonitor:
         else:
             fuel_capacity_liters = 100.0
 
+        brake_temp_max_c: float | None = None
+        player_throttle: float | None = None
+        player_brake: float | None = None
+
         if telem is not None:
+            raw_thr = float(telem.mFilteredThrottle)
+            raw_brk = float(telem.mFilteredBrake)
+            if math.isfinite(raw_thr) and 0.0 <= raw_thr <= 1.0:
+                player_throttle = raw_thr
+            if math.isfinite(raw_brk) and 0.0 <= raw_brk <= 1.0:
+                player_brake = raw_brk
+            b_temps = [
+                bt
+                for idx in range(4)
+                if (bt := _brake_kelvin_to_celsius(float(telem.mWheel[idx].mBrakeTemp))) is not None
+            ]
+            if b_temps:
+                brake_temp_max_c = max(b_temps)
+
             track_name = (
                 telem.mTrackName.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
                 or "Unknown"
@@ -1145,6 +1243,16 @@ class TireMonitor:
                 self._last_lap_in_pit = False
                 self._fcy_during_lap = False
                 self._last_lap_had_fcy = False
+                self._minisector_analyzer.reset()
+                self._last_lap_minisectors = ()
+                self._worst_minisector_vs_rival = None
+                self._lap_drive_samples = 0
+                self._lap_coasting_samples = 0
+                self._lap_full_throttle_samples = 0
+                self._lap_max_brake_temp_c = None
+                self._last_lap_coasting_pct = None
+                self._last_lap_full_throttle_pct = None
+                self._last_lap_max_brake_temp_c = None
                 self._fuel_lap_start = fuel_liters if fuel_liters > 0.0 else None
                 self._fuel_lap_records.clear()
                 self._avg_fuel_per_lap_l = None
@@ -1202,8 +1310,59 @@ class TireMonitor:
                 if self._fuel_lap_start is None or fuel_liters > self._fuel_lap_start + 1.0:
                     self._fuel_lap_start = fuel_liters
 
+            # Acumular métricas de conducción de la vuelta en curso (pedales, coasting y temp máx de frenos)
+            player_speed_kmh = _speed_kmh_from_vec(player.mLocalVel)
+            if not in_pits and player_speed_kmh > 25.0 and player_throttle is not None and player_brake is not None:
+                self._lap_drive_samples += 1
+                if player_throttle < 0.05 and player_brake < 0.05:
+                    self._lap_coasting_samples += 1
+                if player_throttle >= 0.95:
+                    self._lap_full_throttle_samples += 1
+            if not in_pits and brake_temp_max_c is not None:
+                if self._lap_max_brake_temp_c is None or brake_temp_max_c > self._lap_max_brake_temp_c:
+                    self._lap_max_brake_temp_c = brake_temp_max_c
+
+            # Actualizar rastreador de mini-sectores (jugador + rival de adelante en clase)
+            track_len_m = (
+                float(scoring_info.mLapDist)
+                if scoring_info is not None and 500.0 <= float(scoring_info.mLapDist) <= 50000.0
+                else None
+            )
+            self._minisector_analyzer.update(
+                track_length_m=track_len_m,
+                player_lap_dist_m=float(player.mLapDist),
+                player_time_into_lap_s=float(player.mTimeIntoLap),
+                player_speed_kmh=player_speed_kmh,
+                player_in_pits=in_pits,
+                rival_id=rivals["rival_ahead_id"],  # type: ignore[arg-type]
+                rival_lap_dist_m=rivals["rival_lap_dist_m"],  # type: ignore[arg-type]
+                rival_time_into_lap_s=rivals["rival_time_into_lap_s"],  # type: ignore[arg-type]
+                rival_speed_kmh=rivals["rival_speed_kmh"],  # type: ignore[arg-type]
+                rival_in_pits=bool(rivals["in_pits_ahead"]),
+            )
+
             # Al cruzar línea de meta: registrar desgaste y consumo de combustible de vuelta limpia (sin pits ni FCY/SC)
             if completed_laps > self._last_lap:
+                if self._lap_drive_samples > 0:
+                    self._last_lap_coasting_pct = round(
+                        (self._lap_coasting_samples / self._lap_drive_samples) * 100.0, 1
+                    )
+                    self._last_lap_full_throttle_pct = round(
+                        (self._lap_full_throttle_samples / self._lap_drive_samples) * 100.0, 1
+                    )
+                else:
+                    self._last_lap_coasting_pct = None
+                    self._last_lap_full_throttle_pct = None
+                self._last_lap_max_brake_temp_c = self._lap_max_brake_temp_c
+                self._lap_drive_samples = 0
+                self._lap_coasting_samples = 0
+                self._lap_full_throttle_samples = 0
+                self._lap_max_brake_temp_c = None
+
+                lap_minisectors = self._minisector_analyzer.on_player_lap_completed(last_lap_time)
+                self._last_lap_minisectors = tuple(lap_minisectors)
+                ms_summary = self._minisector_analyzer.get_summary()
+                self._worst_minisector_vs_rival = ms_summary["worst_vs_rival"]
                 lap_had_fcy = self._fcy_during_lap or is_fcy_or_yellow
                 is_clean_lap = not self._pit_during_lap and not in_pits and not lap_had_fcy
                 self._last_lap_was_clean = is_clean_lap
@@ -1394,6 +1553,16 @@ class TireMonitor:
                 max_laps=max_laps,
                 is_fcy_or_yellow=is_fcy_or_yellow,
                 last_lap_had_fcy=self._last_lap_had_fcy,
+                last_lap_minisectors=self._last_lap_minisectors,
+                worst_minisector_vs_rival=self._worst_minisector_vs_rival,
+                rain_intensity=rain_intensity,
+                dark_cloud=dark_cloud,
+                track_wetness=track_wetness,
+                track_condition=track_condition,
+                brake_temp_max_c=brake_temp_max_c,
+                last_lap_coasting_pct=self._last_lap_coasting_pct,
+                last_lap_full_throttle_pct=self._last_lap_full_throttle_pct,
+                last_lap_max_brake_temp_c=self._last_lap_max_brake_temp_c,
             )
             self._latest = snapshot
             return snapshot

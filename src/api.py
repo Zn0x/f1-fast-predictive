@@ -12,7 +12,11 @@ from pydantic import BaseModel, Field
 
 from src.dashboard import render_dashboard_html
 from src.database import DEFAULT_DB_PATH, TelemetryDB
-from src.export_data import export_to_csv_bytes, export_to_xlsx_bytes
+from src.export_data import (
+    export_minisectors_csv_bytes,
+    export_to_csv_bytes,
+    export_to_xlsx_bytes,
+)
 from src.fuelcalculator import (
     calculate_clean_fuel_consumption,
     calculate_fuel_strategy,
@@ -91,6 +95,11 @@ class LapTelemetry(BaseModel):
     fr_temp_c: float | None = Field(default=None, ge=-20.0, le=250.0)
     rl_temp_c: float | None = Field(default=None, ge=-20.0, le=250.0)
     rr_temp_c: float | None = Field(default=None, ge=-20.0, le=250.0)
+    coasting_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    full_throttle_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_brake_temp_c: float | None = Field(default=None, ge=-20.0, le=1600.0)
+    track_wetness: float | None = Field(default=None, ge=0.0, le=1.0)
+    rain_intensity: float | None = Field(default=None, ge=0.0, le=1.0)
     wear_laps_remaining: float | None = Field(default=None, ge=0.0)
     gap_ahead: float | None = Field(default=None, ge=0.0)
     gap_behind: float | None = Field(default=None, ge=0.0)
@@ -98,6 +107,7 @@ class LapTelemetry(BaseModel):
     is_in_lap: bool = False
     is_out_lap: bool = False
     is_fcy_sc: bool = False
+    minisectors: list[dict[str, Any]] | None = None
 
 
 # --- Memoria en vivo de la sesión actual ---
@@ -186,6 +196,11 @@ def get_dashboard_data(
             laps_analyzed=setup_summary["laps_analyzed"],
             session_mode=session_mode,
         )
+        minisector_summary = telemetry_db.get_minisector_summary(
+            track_name=sel_track,
+            car_name=sel_car,
+            session_id=sel_sid,
+        )
         return {
             "sessions": sessions,
             "selected_session_id": sel_sid,
@@ -194,7 +209,44 @@ def get_dashboard_data(
             "laps": laps,
             "sector_deltas": setup_summary["sector_deltas"],
             "setup_advice": setup_advice,
+            "minisector_summary": minisector_summary,
         }
+
+
+@app.get("/minisectors/{track_name}")
+def get_minisector_deltas(
+    track_name: str,
+    car_name: str | None = None,
+    session_id: int | None = Query(default=None, ge=1),
+):
+    """Devuelve el desglose por tramo/curva (mini-sectores) contra tu PB y contra el rival de adelante."""
+    with session_lock:
+        return telemetry_db.get_minisector_summary(
+            track_name=track_name,
+            car_name=car_name,
+            session_id=session_id,
+        )
+
+
+@app.get("/export/minisectors-csv")
+def download_minisectors_csv_export(
+    track_name: str | None = None,
+    car_name: str | None = None,
+    session_id: int | None = Query(default=None, ge=1),
+):
+    """Descarga los mini-sectores (tramos/curvas) en formato CSV para SQL / Power BI / Looker Studio."""
+    with session_lock:
+        payload = export_minisectors_csv_bytes(
+            telemetry_db,
+            track_name=track_name,
+            car_name=car_name,
+            session_id=session_id,
+        )
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="telemetry_minisectors.csv"'},
+    )
 
 
 @app.get("/export/csv")
@@ -520,11 +572,23 @@ def process_lap(data: LapTelemetry):
             fr_temp_c=data.fr_temp_c,
             rl_temp_c=data.rl_temp_c,
             rr_temp_c=data.rr_temp_c,
+            coasting_pct=data.coasting_pct,
+            full_throttle_pct=data.full_throttle_pct,
+            max_brake_temp_c=data.max_brake_temp_c,
+            track_wetness=data.track_wetness,
+            rain_intensity=data.rain_intensity,
             is_valid=data.is_valid,
             is_in_lap=data.is_in_lap,
             is_out_lap=data.is_out_lap,
             is_fcy_sc=data.is_fcy_sc,
         )
+
+        if data.minisectors:
+            telemetry_db.record_minisectors(
+                session_id=session_state.db_session_id,
+                lap_number=data.lap_number,
+                records=data.minisectors,
+            )
 
         sector_deltas = telemetry_db.compute_sector_deltas(
             track_name=data.track_name,

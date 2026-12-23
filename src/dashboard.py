@@ -139,6 +139,11 @@ def render_dashboard_html() -> str:
       </div>
     </div>
 
+    <div class="card" style="margin-bottom:16px;">
+      <h2>Análisis por Curva / Mini-Sector (Delta vs Rival y Velocidad Mínima en Vértice)</h2>
+      <div id="minisectorBox"></div>
+    </div>
+
     <div class="card">
       <h2>Detalle de Vueltas Registradas</h2>
       <div style="overflow-x:auto;">
@@ -153,6 +158,8 @@ def render_dashboard_html() -> str:
               <th>Fuel (L)</th>
               <th>FL / FR (%)</th>
               <th>RL / RR (%)</th>
+              <th>Coasting</th>
+              <th>Freno Máx</th>
               <th>Estado</th>
             </tr>
           </thead>
@@ -296,6 +303,29 @@ def render_dashboard_html() -> str:
         .join("");
       document.getElementById("setupReasons").innerHTML = reasons || "<li>Sin datos de telemetría todavía.</li>";
 
+      // Mini-sectores / curvas vs rival
+      const msList = data.minisector_summary?.minisectors || [];
+      const msBox = document.getElementById("minisectorBox");
+      if (!msList.length) {
+        msBox.innerHTML = '<div class="empty">Todavía no hay mini-sectores registrados (se graban automáticamente en LMU al completar vueltas).</div>';
+      } else {
+        const maxMs = Math.max(0.3, ...msList.map(m => Math.abs(m.avg_delta_vs_rival_s ?? m.avg_delta_vs_pb_s ?? 0)));
+        msBox.innerHTML = msList.map(m => {
+          const d = m.avg_delta_vs_rival_s !== null && m.avg_delta_vs_rival_s !== undefined ? m.avg_delta_vs_rival_s : m.avg_delta_vs_pb_s;
+          const pct = d !== null && d !== undefined ? Math.min(100, (Math.abs(d) / maxMs) * 100) : 0;
+          const color = d === null || d === undefined ? "#475569" : (d <= 0 ? "var(--green)" : (d <= 0.12 ? "var(--yellow)" : "var(--accent)"));
+          const vminTxt = m.avg_player_vmin_kmh !== null ? `${fmt(m.avg_player_vmin_kmh, 0)} km/h` : "--";
+          const rVminTxt = m.avg_rival_vmin_kmh !== null ? ` vs ${fmt(m.avg_rival_vmin_kmh, 0)}` : "";
+          return `
+            <div class="sector-row" style="grid-template-columns: 78px 140px 1fr 85px;">
+              <strong>Tramo ${m.minisector_idx}</strong>
+              <span style="color:var(--muted)">Vmin ${vminTxt}${rVminTxt}</span>
+              <div class="bar-bg"><div class="bar-fill" style="width:${pct}%; background:${color};"></div></div>
+              <span style="color:${color}; text-align:right;">${d !== null && d !== undefined ? (d >= 0 ? "+" : "") + fmt(d) + "s" : "--"}</span>
+            </div>`;
+        }).join("");
+      }
+
       // Tabla de vueltas
       const tbody = document.getElementById("lapsTableBody");
       if (!laps.length) {
@@ -320,6 +350,8 @@ def render_dashboard_html() -> str:
               <td>${fmt(l.fuel_used_l, 2)}</td>
               <td>${fmt(l.fl_wear_pct, 0)} / ${fmt(l.fr_wear_pct, 0)}</td>
               <td>${fmt(l.rl_wear_pct, 0)} / ${fmt(l.rr_wear_pct, 0)}</td>
+              <td>${l.coasting_pct !== null && l.coasting_pct !== undefined ? fmt(l.coasting_pct, 1) + "%" : "--"}</td>
+              <td>${l.max_brake_temp_c !== null && l.max_brake_temp_c !== undefined ? fmt(l.max_brake_temp_c, 0) + "°C" : "--"}</td>
               <td>${badge}</td>
             </tr>`;
         }).join("");

@@ -45,6 +45,11 @@ LAPS_EXPORT_COLUMNS = [
     "rr_temp_c",
     "front_temp_avg_c",
     "rear_temp_avg_c",
+    "coasting_pct",
+    "full_throttle_pct",
+    "max_brake_temp_c",
+    "track_wetness",
+    "rain_intensity",
     "is_valid",
     "is_in_lap",
     "is_out_lap",
@@ -81,6 +86,27 @@ SUMMARY_EXPORT_COLUMNS = [
     "avg_fr_wear_pct",
     "avg_rl_wear_pct",
     "avg_rr_wear_pct",
+]
+
+MINISECTORS_EXPORT_COLUMNS = [
+    "minisector_row_id",
+    "session_id",
+    "sim",
+    "track_name",
+    "car_name",
+    "lap_number",
+    "minisector_idx",
+    "dist_start_m",
+    "dist_end_m",
+    "player_dt_s",
+    "player_vmin_kmh",
+    "player_vmax_kmh",
+    "rival_dt_s",
+    "rival_vmin_kmh",
+    "delta_vs_rival_s",
+    "delta_vs_pb_s",
+    "vmin_diff_vs_rival_kmh",
+    "created_at",
 ]
 
 
@@ -263,6 +289,27 @@ def build_xlsx_workbook_bytes(sheets: list[tuple[str, list[str], list[dict[str, 
     return out.getvalue()
 
 
+def export_minisectors_csv_bytes(
+    db: TelemetryDB,
+    *,
+    track_name: str | None = None,
+    car_name: str | None = None,
+    session_id: int | None = None,
+) -> bytes:
+    """Genera CSV (UTF-8 BOM) de mini-sectores/curvas vs rival y PB para SQL / Power BI / Looker Studio."""
+    rows = db.get_minisectors_export_rows(
+        track_name=track_name,
+        car_name=car_name,
+        session_id=session_id,
+    )
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=MINISECTORS_EXPORT_COLUMNS, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8-sig")
+
+
 def export_to_xlsx_bytes(
     db: TelemetryDB,
     *,
@@ -271,7 +318,7 @@ def export_to_xlsx_bytes(
     session_id: int | None = None,
     valid_only: bool = False,
 ) -> bytes:
-    """Genera un libro Excel .xlsx con modelo estrella: Laps_Fact, Sessions_Dim y Track_Car_Summary."""
+    """Genera un libro Excel .xlsx con modelo estrella: Laps_Fact, Sessions_Dim, Track_Car_Summary y MiniSectors_Fact."""
     raw_laps = db.get_laps_export_rows(
         track_name=track_name,
         car_name=car_name,
@@ -281,12 +328,18 @@ def export_to_xlsx_bytes(
     laps_fact = enrich_lap_rows(db, raw_laps)
     sessions_dim = db.list_sessions(limit=500)
     summary_rows = db.get_track_car_summary_rows()
+    minisectors_fact = db.get_minisectors_export_rows(
+        track_name=track_name,
+        car_name=car_name,
+        session_id=session_id,
+    )
 
     return build_xlsx_workbook_bytes(
         [
             ("Laps_Fact", LAPS_EXPORT_COLUMNS, laps_fact),
             ("Sessions_Dim", SESSIONS_EXPORT_COLUMNS, sessions_dim),
             ("Track_Car_Summary", SUMMARY_EXPORT_COLUMNS, summary_rows),
+            ("MiniSectors_Fact", MINISECTORS_EXPORT_COLUMNS, minisectors_fact),
         ]
     )
 
@@ -318,6 +371,16 @@ def export_files(
                 )
             )
             created.append(csv_file)
+            ms_csv_file = out_path / "telemetry_minisectors.csv"
+            ms_csv_file.write_bytes(
+                export_minisectors_csv_bytes(
+                    db,
+                    track_name=track_name,
+                    car_name=car_name,
+                    session_id=session_id,
+                )
+            )
+            created.append(ms_csv_file)
         if fmt in ("xlsx", "both"):
             xlsx_file = out_path / "telemetry_report.xlsx"
             xlsx_file.write_bytes(

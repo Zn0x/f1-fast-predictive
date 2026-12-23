@@ -50,15 +50,16 @@ flowchart LR
 ### 3. Tiempo Real en Le Mans Ultimate (`src/tire_monitor.py`, `src/race_engineer.py`, `src/tactical_advisor.py`)
 - Lectura thread-safe de `LMU_Data`: desgaste real (`mWear`), temperaturas (`°C`), sectores (`S1/S2/S3`), combustible y capacidad real, `mTrackTemp`, `mAmbientTemp`, duración real de sesión (`mEndET`/`mMaxLaps`) y detección automática de **FCY / Safety Car** (`mYellowFlagState`).
 - **Detección automática de sesión (`AUTO`):** lee `rF2ScoringInfo.mSession` (`PRACTICE`, `QUALY`, `WARMUP`, `RACE`) y actualiza en vivo tanto el overlay como las reglas de radio sin pasar flags manuales.
-- **Tácticas con rival de la misma clase:** filtra por `mVehicleClass` para detectar acercamiento (`-1 TC`), aire sucio (`Brake Bias -0.5%` / undercut) y entrada a boxes del rival (box inmediato vs overcut de 2 vueltas) con cooldowns y cola de voz priorizada.
+- **Tácticas con rival de la misma clase:** filtra por `mVehicleClass` para detectar acercamiento (`-1 TC`), aire sucio (`Brake Bias -0.5%` / undercut), entrada a boxes del rival (box inmediato vs overcut de 2 vueltas) y **pérdida exacta por sector y curva/mini-sector** (`src/minisector_analyzer.py`: 12 tramos por vuelta comparando tiempo de paso y velocidad mínima en vértice `Vmin` contra tu PB y el rival de adelante) con cooldowns y cola de voz priorizada.
 - **Overlays PyQt6 (`src/tire_overlay.py`, `src/setup_overlay.py`):** ventanas transparentes, *always-on-top* y *click-through* compartiendo el mismo lector `TireMonitor`.
 
 ### 4. Persistencia SQLite, Dashboard Post-Tanda y Exportación BI (`src/database.py`, `src/dashboard.py`, `src/export_data.py`)
-- Base local `data/telemetry.db` (modo `WAL`, thread-safe) con tablas `sessions` y `laps` (incluyendo sectores `S1/S2/S3`, desgaste/temp por rueda y flags de validez).
-- **Dashboard web 100% offline** en `http://127.0.0.1:8000/dashboard`: KPIs (PB, vuelta teórica, ganancia potencial), evolución de tiempos, barras de delta por sector, curvas de desgaste de las 4 gomas y setup recomendado.
+- Base local `data/telemetry.db` (modo `WAL`, thread-safe) con tablas `sessions`, `laps` (sectores `S1/S2/S3`, desgaste/temp por rueda y flags de validez) y `minisectors` (tramos/curvas vs PB y rival).
+- **Dashboard web 100% offline** en `http://127.0.0.1:8000/dashboard`: KPIs (PB, vuelta teórica, ganancia potencial), evolución de tiempos, barras de delta por sector y **por tramo/curva (`Vmin` propia vs rival)**, curvas de desgaste de las 4 gomas y setup recomendado.
 - **Exportación para SQL, Power BI y Looker Studio:**
-  - `telemetry_laps.csv` (UTF-8 BOM con columnas calculadas `delta_to_pb_s`, `delta_s1/s2/s3_s`, promedios delantero/trasero).
-  - `telemetry_report.xlsx` en **modelo estrella de 3 hojas**: `Laps_Fact`, `Sessions_Dim` y `Track_Car_Summary`.
+  - `telemetry_laps.csv` y `telemetry_minisectors.csv` (UTF-8 BOM con columnas calculadas `delta_to_pb_s`, `delta_s1/s2/s3_s`, promedios delantero/trasero y deltas por curva).
+  - `telemetry_report.xlsx` en **modelo estrella de 4 hojas**: `Laps_Fact`, `Sessions_Dim`, `Track_Car_Summary` y `MiniSectors_Fact`.
+  - Pack de práctica listo en `docs/sql_bi_queries.sql` con consultas SQL (CTEs y Window Functions), medidas **DAX** para Power BI y campos calculados para Looker Studio.
 
 ---
 
@@ -106,7 +107,7 @@ Hacé doble clic en `start_engineer.bat` o ejecutá:
 .\venv\Scripts\python.exe -m src.calibrate_lmu_model
 ```
 
-### 5. Correr la suite de tests (61 tests unitarios)
+### 5. Correr la suite de tests (64 tests unitarios)
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
@@ -123,11 +124,13 @@ Hacé doble clic en `start_engineer.bat` o ejecutá:
 | `GET` | `/pace-summary` | Promedio recortado de tiempos y consumo limpio móvil |
 | `GET` | `/fuel-plan` | Cálculo de combustible Qualy/Carrera (Push vs Lift & Coast) |
 | `GET` | `/delta/{track_name}` | PB, vuelta teórica (`best_s1 + best_s2 + best_s3`) y deltas por sector |
+| `GET` | `/minisectors/{track_name}` | Desglose por tramo/curva (mini-sectores) vs rival de adelante y PB (`Vmin`) |
 | `GET` | `/setup-advice/{track_name}` | Recomendaciones de Electrónica y Aerodinámica (`QUALY` / `RACE` / `PRACTICE`) |
 | `GET` | `/sessions` | Listado de sesiones registradas en SQLite |
 | `GET` | `/dashboard` | Dashboard web post-tanda (HTML/SVG offline) |
 | `GET` | `/export/csv` | Descarga `telemetry_laps.csv` enriquecido para BI |
-| `GET` | `/export/xlsx` | Descarga `telemetry_report.xlsx` (`Laps_Fact`, `Sessions_Dim`, `Track_Car_Summary`) |
+| `GET` | `/export/minisectors-csv` | Descarga `telemetry_minisectors.csv` (tramos/curvas vs rival) |
+| `GET` | `/export/xlsx` | Descarga `telemetry_report.xlsx` (`Laps_Fact`, `Sessions_Dim`, `Track_Car_Summary`, `MiniSectors_Fact`) |
 
 ---
 
@@ -136,6 +139,8 @@ Hacé doble clic en `start_engineer.bat` o ejecutá:
 ```text
 ├── F1PredictiveEngineer.cs      # Plugin C# endurecido para Crew Chief V4
 ├── start_engineer.bat           # Lanzador rápido (Voz + Overlays + Dashboard)
+├── docs/
+│   └── sql_bi_queries.sql       # Consultas SQL, medidas DAX (Power BI) y Looker Studio
 ├── models/
 │   ├── xgb_tyre_degradation_v3.json
 │   ├── model_metadata.json
@@ -151,6 +156,7 @@ Hacé doble clic en `start_engineer.bat` o ejecutá:
 │   ├── fuelcalculator.py        # Consumo limpio móvil y estrategia de tanque
 │   ├── ingestion.py             # Descarga y limpieza de vueltas FastF1
 │   ├── live_sim.py              # Replay de carrera contra la API
+│   ├── minisector_analyzer.py   # Analizador de 12 mini-sectores/curvas vs rival y PB
 │   ├── race_engineer.py         # Orquestador en vivo (radio priorizada + LMU)
 │   ├── setup_advisor.py         # Motor de recomendaciones de Electrónica y Aero
 │   ├── setup_overlay.py         # Overlay transparente PyQt6 de Setup (AUTO)
@@ -159,5 +165,5 @@ Hacé doble clic en `start_engineer.bat` o ejecutá:
 │   ├── tire_monitor.py          # Lector unificado thread-safe de LMU_Data
 │   ├── tire_overlay.py          # Overlay transparente PyQt6 de neumáticos
 │   └── train.py                 # Entrenamiento v3 con Leave-One-GP-Out CV
-└── tests/                       # 61 tests unitarios y de integración
+└── tests/                       # 64 tests unitarios y de integración
 ```

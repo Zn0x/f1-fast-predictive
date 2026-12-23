@@ -71,6 +71,11 @@ class TelemetryDB:
                     fr_temp_c REAL,
                     rl_temp_c REAL,
                     rr_temp_c REAL,
+                    coasting_pct REAL,
+                    full_throttle_pct REAL,
+                    max_brake_temp_c REAL,
+                    track_wetness REAL,
+                    rain_intensity REAL,
                     is_valid INTEGER NOT NULL DEFAULT 1,
                     is_in_lap INTEGER NOT NULL DEFAULT 0,
                     is_out_lap INTEGER NOT NULL DEFAULT 0,
@@ -93,6 +98,11 @@ class TelemetryDB:
                 "fr_temp_c",
                 "rl_temp_c",
                 "rr_temp_c",
+                "coasting_pct",
+                "full_throttle_pct",
+                "max_brake_temp_c",
+                "track_wetness",
+                "rain_intensity",
             ):
                 if col_name not in existing_cols:
                     cur.execute(f"ALTER TABLE laps ADD COLUMN {col_name} REAL;")
@@ -106,6 +116,34 @@ class TelemetryDB:
                 """
                 CREATE INDEX IF NOT EXISTS idx_laps_session_valid
                 ON laps (session_id, is_valid, is_in_lap, is_out_lap, is_fcy_sc);
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS minisectors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL,
+                    lap_number INTEGER NOT NULL,
+                    minisector_idx INTEGER NOT NULL,
+                    dist_start_m REAL,
+                    dist_end_m REAL,
+                    player_dt_s REAL NOT NULL,
+                    player_vmin_kmh REAL,
+                    player_vmax_kmh REAL,
+                    rival_dt_s REAL,
+                    rival_vmin_kmh REAL,
+                    delta_vs_rival_s REAL,
+                    delta_vs_pb_s REAL,
+                    vmin_diff_vs_rival_kmh REAL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_minisectors_session_lap
+                ON minisectors (session_id, lap_number, minisector_idx);
                 """
             )
             self._conn.commit()
@@ -162,6 +200,11 @@ class TelemetryDB:
         fr_temp_c: float | None = None,
         rl_temp_c: float | None = None,
         rr_temp_c: float | None = None,
+        coasting_pct: float | None = None,
+        full_throttle_pct: float | None = None,
+        max_brake_temp_c: float | None = None,
+        track_wetness: float | None = None,
+        rain_intensity: float | None = None,
         is_valid: bool = True,
         is_in_lap: bool = False,
         is_out_lap: bool = False,
@@ -178,10 +221,12 @@ class TelemetryDB:
                     fuel_used_l, tyre_wear_avg,
                     fl_wear_pct, fr_wear_pct, rl_wear_pct, rr_wear_pct,
                     fl_temp_c, fr_temp_c, rl_temp_c, rr_temp_c,
+                    coasting_pct, full_throttle_pct, max_brake_temp_c,
+                    track_wetness, rain_intensity,
                     is_valid, is_in_lap, is_out_lap, is_fcy_sc,
                     created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     int(session_id),
@@ -200,6 +245,11 @@ class TelemetryDB:
                     float(fr_temp_c) if fr_temp_c is not None else None,
                     float(rl_temp_c) if rl_temp_c is not None else None,
                     float(rr_temp_c) if rr_temp_c is not None else None,
+                    float(coasting_pct) if coasting_pct is not None else None,
+                    float(full_throttle_pct) if full_throttle_pct is not None else None,
+                    float(max_brake_temp_c) if max_brake_temp_c is not None else None,
+                    float(track_wetness) if track_wetness is not None else None,
+                    float(rain_intensity) if rain_intensity is not None else None,
                     1 if is_valid else 0,
                     1 if is_in_lap else 0,
                     1 if is_out_lap else 0,
@@ -561,6 +611,11 @@ class TelemetryDB:
                     l.fr_temp_c,
                     l.rl_temp_c,
                     l.rr_temp_c,
+                    l.coasting_pct,
+                    l.full_throttle_pct,
+                    l.max_brake_temp_c,
+                    l.track_wetness,
+                    l.rain_intensity,
                     l.is_valid,
                     l.is_in_lap,
                     l.is_out_lap,
@@ -654,3 +709,176 @@ class TelemetryDB:
                 }
             )
         return out
+
+    def record_minisectors(
+        self,
+        session_id: int,
+        lap_number: int,
+        records: list[dict[str, Any]],
+        *,
+        created_at: str | None = None,
+    ) -> int:
+        """Persiste los mini-sectores (tramos/curvas) completados de una vuelta."""
+        if not records:
+            return 0
+        ts = created_at or _utc_now_iso()
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO minisectors (
+                    session_id, lap_number, minisector_idx,
+                    dist_start_m, dist_end_m,
+                    player_dt_s, player_vmin_kmh, player_vmax_kmh,
+                    rival_dt_s, rival_vmin_kmh,
+                    delta_vs_rival_s, delta_vs_pb_s, vmin_diff_vs_rival_kmh,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                [
+                    (
+                        int(session_id),
+                        int(lap_number),
+                        int(r["minisector_idx"]),
+                        float(r["dist_start_m"]) if r.get("dist_start_m") is not None else None,
+                        float(r["dist_end_m"]) if r.get("dist_end_m") is not None else None,
+                        float(r["player_dt_s"]),
+                        float(r["player_vmin_kmh"]) if r.get("player_vmin_kmh") is not None else None,
+                        float(r["player_vmax_kmh"]) if r.get("player_vmax_kmh") is not None else None,
+                        float(r["rival_dt_s"]) if r.get("rival_dt_s") is not None else None,
+                        float(r["rival_vmin_kmh"]) if r.get("rival_vmin_kmh") is not None else None,
+                        float(r["delta_vs_rival_s"]) if r.get("delta_vs_rival_s") is not None else None,
+                        float(r["delta_vs_pb_s"]) if r.get("delta_vs_pb_s") is not None else None,
+                        float(r["vmin_diff_vs_rival_kmh"]) if r.get("vmin_diff_vs_rival_kmh") is not None else None,
+                        ts,
+                    )
+                    for r in records
+                    if r.get("player_dt_s") is not None
+                ],
+            )
+            self._conn.commit()
+            return len(records)
+
+    def get_minisectors_export_rows(
+        self,
+        *,
+        track_name: str | None = None,
+        car_name: str | None = None,
+        session_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Devuelve tabla de hechos de mini-sectores unida con sesiones para Dashboard, SQL y BI."""
+        where_clauses = ["m.player_dt_s > 0"]
+        params: list[Any] = []
+        if track_name and track_name.strip():
+            where_clauses.append("LOWER(s.track_name) = LOWER(?)")
+            params.append(track_name.strip())
+        if car_name and car_name.strip():
+            where_clauses.append("LOWER(s.car_name) = LOWER(?)")
+            params.append(car_name.strip())
+        if session_id is not None:
+            where_clauses.append("m.session_id = ?")
+            params.append(int(session_id))
+
+        where_sql = " AND ".join(where_clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    m.id AS minisector_row_id,
+                    m.session_id,
+                    s.sim,
+                    s.track_name,
+                    s.car_name,
+                    m.lap_number,
+                    m.minisector_idx,
+                    m.dist_start_m,
+                    m.dist_end_m,
+                    m.player_dt_s,
+                    m.player_vmin_kmh,
+                    m.player_vmax_kmh,
+                    m.rival_dt_s,
+                    m.rival_vmin_kmh,
+                    m.delta_vs_rival_s,
+                    m.delta_vs_pb_s,
+                    m.vmin_diff_vs_rival_kmh,
+                    m.created_at
+                FROM minisectors m
+                JOIN sessions s ON s.id = m.session_id
+                WHERE {where_sql}
+                ORDER BY m.session_id ASC, m.lap_number ASC, m.minisector_idx ASC;
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_minisector_summary(
+        self,
+        track_name: str,
+        car_name: str | None = None,
+        *,
+        session_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Agrega por mini-sector el delta promedio vs rival, delta vs PB y velocidad mínima."""
+        where_clauses = ["LOWER(s.track_name) = LOWER(?)"]
+        params: list[Any] = [track_name.strip()]
+        if car_name and car_name.strip():
+            where_clauses.append("LOWER(s.car_name) = LOWER(?)")
+            params.append(car_name.strip())
+        if session_id is not None:
+            where_clauses.append("m.session_id = ?")
+            params.append(int(session_id))
+        where_sql = " AND ".join(where_clauses)
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    m.minisector_idx,
+                    MIN(m.dist_start_m) AS dist_start_m,
+                    MAX(m.dist_end_m) AS dist_end_m,
+                    COUNT(m.id) AS samples,
+                    AVG(m.player_dt_s) AS avg_player_dt_s,
+                    AVG(m.player_vmin_kmh) AS avg_player_vmin_kmh,
+                    AVG(m.rival_dt_s) AS avg_rival_dt_s,
+                    AVG(m.rival_vmin_kmh) AS avg_rival_vmin_kmh,
+                    AVG(m.delta_vs_rival_s) AS avg_delta_vs_rival_s,
+                    AVG(m.delta_vs_pb_s) AS avg_delta_vs_pb_s,
+                    AVG(m.vmin_diff_vs_rival_kmh) AS avg_vmin_diff_kmh
+                FROM minisectors m
+                JOIN sessions s ON s.id = m.session_id
+                WHERE {where_sql}
+                GROUP BY m.minisector_idx
+                ORDER BY m.minisector_idx ASC;
+                """,
+                params,
+            ).fetchall()
+
+        def _r(val: Any, n: int = 3) -> float | None:
+            return round(float(val), n) if val is not None else None
+
+        sectors = [
+            {
+                "minisector_idx": int(r["minisector_idx"]),
+                "dist_start_m": _r(r["dist_start_m"], 1),
+                "dist_end_m": _r(r["dist_end_m"], 1),
+                "samples": int(r["samples"]),
+                "avg_player_dt_s": _r(r["avg_player_dt_s"], 3),
+                "avg_player_vmin_kmh": _r(r["avg_player_vmin_kmh"], 1),
+                "avg_rival_dt_s": _r(r["avg_rival_dt_s"], 3),
+                "avg_rival_vmin_kmh": _r(r["avg_rival_vmin_kmh"], 1),
+                "avg_delta_vs_rival_s": _r(r["avg_delta_vs_rival_s"], 3),
+                "avg_delta_vs_pb_s": _r(r["avg_delta_vs_pb_s"], 3),
+                "avg_vmin_diff_kmh": _r(r["avg_vmin_diff_kmh"], 1),
+            }
+            for r in rows
+        ]
+        with_rival = [s for s in sectors if s["avg_delta_vs_rival_s"] is not None]
+        worst_vs_rival = (
+            max(with_rival, key=lambda s: s["avg_delta_vs_rival_s"]) if with_rival else None
+        )
+        return {
+            "track_name": track_name.strip(),
+            "car_name": car_name.strip() if car_name else None,
+            "minisectors": sectors,
+            "worst_vs_rival": worst_vs_rival,
+        }

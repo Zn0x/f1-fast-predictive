@@ -95,10 +95,10 @@ class TestDashboardAndBIExport(unittest.TestCase):
             sheet1_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
             self.assertIn("Ferrari 499P", sheet1_xml)
 
-        # Verificar también exportación a disco desde export_files (CLI)
+        # Verificar también exportación a disco desde export_files (CLI: laps CSV, minisectors CSV y XLSX)
         out_dir = Path(self._tmpdir.name) / "exports"
         created = export_files(db_path=self.db_path, out_dir=out_dir, fmt="both")
-        self.assertEqual(len(created), 2)
+        self.assertEqual(len(created), 3)
         for p in created:
             self.assertTrue(p.exists())
             self.assertGreater(p.stat().st_size, 100)

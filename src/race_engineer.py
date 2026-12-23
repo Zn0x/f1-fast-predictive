@@ -510,6 +510,11 @@ def build_valid_lap_payload(
         "fr_temp_c": _clean_opt_float(fr_ws.temp_c if fr_ws else None, min_val=-20.0, max_val=250.0),
         "rl_temp_c": _clean_opt_float(rl_ws.temp_c if rl_ws else None, min_val=-20.0, max_val=250.0),
         "rr_temp_c": _clean_opt_float(rr_ws.temp_c if rr_ws else None, min_val=-20.0, max_val=250.0),
+        "coasting_pct": _clean_opt_float(snap.last_lap_coasting_pct, min_val=0.0, max_val=100.0),
+        "full_throttle_pct": _clean_opt_float(snap.last_lap_full_throttle_pct, min_val=0.0, max_val=100.0),
+        "max_brake_temp_c": _clean_opt_float(snap.last_lap_max_brake_temp_c, min_val=-20.0, max_val=1600.0),
+        "track_wetness": _clean_opt_float(snap.track_wetness, min_val=0.0, max_val=1.0),
+        "rain_intensity": _clean_opt_float(snap.rain_intensity, min_val=0.0, max_val=1.0),
         "wear_laps_remaining": _clean_opt_float(snap.critical_laps_remaining, min_val=0.0),
         "gap_ahead": _clean_opt_float(snap.gap_ahead, min_val=0.0),
         "gap_behind": _clean_opt_float(snap.gap_behind_s, min_val=0.0),
@@ -517,6 +522,7 @@ def build_valid_lap_payload(
         "is_in_lap": bool(is_pit_lap),
         "is_out_lap": bool(tyre_life == 1),
         "is_fcy_sc": bool(snap.last_lap_had_fcy),
+        "minisectors": list(snap.last_lap_minisectors) if snap.last_lap_minisectors else None,
     }
 
 
@@ -1154,6 +1160,21 @@ def run_lmu_session(
                         ttl_seconds=12.0,
                         event_type="tire_critical",
                         bypass_llm=True,
+                    )
+
+                # Alertas de clima/lluvia y sobrecalentamiento de frenos (en cualquier sesión)
+                for sw_call in tactical_advisor.check_safety_and_weather_alerts(snap):
+                    speak(
+                        sw_call.message,
+                        priority=sw_call.priority,
+                        ttl_seconds=sw_call.ttl_seconds,
+                        event_type=sw_call.category,
+                        telemetry_context={
+                            "track_condition": snap.track_condition,
+                            "track_wetness": snap.track_wetness,
+                            "brake_temp_max_c": snap.brake_temp_max_c,
+                        },
+                        bypass_llm=(sw_call.priority == VOICE_PRIORITY_CRITICAL),
                     )
 
                 # Eventos tácticos instantáneos (solo en carrera: ej. rival de adelante entra a boxes)

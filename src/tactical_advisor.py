@@ -55,6 +55,7 @@ class TacticalVoiceAdvisor:
         self._prev_in_pits_ahead: bool | None = None
         self._prev_gap_ahead: float | None = None
         self._prev_front_temp_c: float | None = None
+        self._prev_raining: bool | None = None
         self._dirty_air_laps: int = 0
 
     def reset(self) -> None:
@@ -63,6 +64,7 @@ class TacticalVoiceAdvisor:
         self._prev_in_pits_ahead = None
         self._prev_gap_ahead = None
         self._prev_front_temp_c = None
+        self._prev_raining = None
         self._dirty_air_laps = 0
 
     def _can_emit(self, category: str, *, lap: int, now: float) -> bool:
@@ -77,6 +79,87 @@ class TacticalVoiceAdvisor:
     def _mark_emitted(self, category: str, *, lap: int, now: float) -> None:
         self._last_ts_by_cat[category] = now
         self._last_lap_by_cat[category] = lap
+
+    def check_safety_and_weather_alerts(
+        self,
+        snap: TelemetrySnapshot,
+        *,
+        now: float | None = None,
+    ) -> list[TacticalCall]:
+        """Alertas en vivo (en cualquier sesión) de lluvia/crossover y sobrecalentamiento de frenos."""
+        if not snap.connected or snap.in_pits:
+            return []
+
+        ts = time.monotonic() if now is None else now
+        lap = snap.lap_number
+        calls: list[TacticalCall] = []
+
+        # 1. Inicio de lluvia (transición False -> True)
+        is_raining = snap.rain_intensity >= 0.08
+        rain_started = self._prev_raining is False and is_raining
+        self._prev_raining = is_raining
+        if rain_started and self._can_emit("weather_rain_start", lap=lap, now=ts):
+            self._mark_emitted("weather_rain_start", lap=lap, now=ts)
+            calls.append(
+                TacticalCall(
+                    priority=PRIORITY_NORMAL,
+                    category="weather_rain_start",
+                    message="Atención, empieza a llover en pista. Preparate para evaluar neumáticos de lluvia.",
+                    ttl_seconds=15.0,
+                )
+            )
+
+        # 2. Crossover a neumáticos de lluvia (pista mojada >= 30% con slicks)
+        comp_low = (snap.compound or "").strip().lower()
+        on_wets = any(k in comp_low for k in ("wet", "rain", "inter"))
+        if not on_wets and snap.track_wetness >= 0.30 and self._can_emit("weather_wet_crossover", lap=lap, now=ts):
+            self._mark_emitted("weather_wet_crossover", lap=lap, now=ts)
+            wet_pct = int(round(snap.track_wetness * 100.0))
+            calls.append(
+                TacticalCall(
+                    priority=PRIORITY_CRITICAL,
+                    category="weather_wet_crossover",
+                    message=f"Pista mojada al {wet_pct} por ciento. Crossover alcanzado, entrá por gomas de lluvia.",
+                    ttl_seconds=12.0,
+                )
+            )
+        # 3. Crossover a slicks (pista secándose <= 10% con wets y sin lluvia)
+        elif (
+            on_wets
+            and snap.track_wetness <= 0.10
+            and snap.rain_intensity < 0.05
+            and self._can_emit("weather_dry_crossover", lap=lap, now=ts)
+        ):
+            self._mark_emitted("weather_dry_crossover", lap=lap, now=ts)
+            calls.append(
+                TacticalCall(
+                    priority=PRIORITY_NORMAL,
+                    category="weather_dry_crossover",
+                    message="La pista se está secando. Ventana para volver a slicks en las próximas vueltas.",
+                    ttl_seconds=15.0,
+                )
+            )
+
+        # 4. Sobrecalentamiento de frenos (>= 850°C)
+        if (
+            snap.brake_temp_max_c is not None
+            and snap.brake_temp_max_c >= 850.0
+            and self._can_emit("brake_overheat", lap=lap, now=ts)
+        ):
+            self._mark_emitted("brake_overheat", lap=lap, now=ts)
+            calls.append(
+                TacticalCall(
+                    priority=PRIORITY_CRITICAL,
+                    category="brake_overheat",
+                    message=(
+                        f"Atención, frenos sobrecalentados a {snap.brake_temp_max_c:.0f} grados. "
+                        "Suavizá frenadas o abrí conductos en boxes."
+                    ),
+                    ttl_seconds=10.0,
+                )
+            )
+
+        return calls
 
     def check_live_events(
         self,
@@ -250,6 +333,53 @@ class TacticalVoiceAdvisor:
                     category="closing_in",
                     message=msg,
                     ttl_seconds=10.0,
+                )
+            )
+
+        # 4. Pérdida clara por sector o curva (mini-sector) contra el rival de adelante
+        worst_sec_name = None
+        worst_sec_loss = 0.0
+        if snap.sector_delta_ahead:
+            pos_secs = {
+                k: float(v)
+                for k, v in snap.sector_delta_ahead.items()
+                if v is not None and float(v) >= 0.25
+            }
+            if pos_secs:
+                worst_sec_name = max(pos_secs, key=lambda k: pos_secs[k])
+                worst_sec_loss = pos_secs[worst_sec_name]
+
+        worst_ms = snap.worst_minisector_vs_rival
+        ms_loss = (
+            float(worst_ms["delta_vs_rival_s"])
+            if worst_ms and worst_ms.get("delta_vs_rival_s") is not None
+            else 0.0
+        )
+        if (worst_sec_name is not None or ms_loss >= 0.18) and self._can_emit(
+            "rival_sector_loss", lap=lap, now=ts
+        ):
+            self._mark_emitted("rival_sector_loss", lap=lap, now=ts)
+            parts: list[str] = []
+            if worst_sec_name is not None:
+                sec_num = worst_sec_name.replace("S", "")
+                parts.append(
+                    f"Contra el rival de adelante perdés {worst_sec_loss:.2f} segundos en el sector {sec_num}."
+                )
+            if worst_ms and ms_loss >= 0.18:
+                ms_idx = worst_ms["minisector_idx"]
+                vmin_diff = worst_ms.get("vmin_diff_vs_rival_kmh")
+                if vmin_diff is not None and float(vmin_diff) <= -3.0:
+                    parts.append(
+                        f"En el tramo {ms_idx} perdés {ms_loss:.2f} segundos y pasás {abs(float(vmin_diff)):.0f} kilómetros por hora más lento en el vértice."
+                    )
+                else:
+                    parts.append(f"Tu mayor pérdida está en el tramo {ms_idx}, {ms_loss:.2f} segundos.")
+            calls.append(
+                TacticalCall(
+                    priority=PRIORITY_NORMAL,
+                    category="rival_sector_loss",
+                    message=" ".join(parts),
+                    ttl_seconds=12.0,
                 )
             )
 

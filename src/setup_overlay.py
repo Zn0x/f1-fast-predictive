@@ -284,8 +284,10 @@ class SetupOverlayWindow(QWidget):
 
         track = advice.get("track_name", "Unknown")
         aero = str(advice.get("aero_profile", "media")).upper()
-        short_track = track if len(track) <= 18 else track[:16] + "…"
-        self.lbl_track.setText(f"{short_track} · AERO {aero}")
+        cond = str(advice.get("track_condition", "SECA")).upper()
+        cond_tag = f" · {cond}" if cond in ("HÚMEDA", "MOJADA") else ""
+        short_track = track if len(track) <= 16 else track[:14] + "…"
+        self.lbl_track.setText(f"{short_track} · AERO {aero}{cond_tag}")
 
         cards = advice.get("overlay_cards", {})
         for key, tile in self.tiles.items():
@@ -418,6 +420,7 @@ class SetupOverlayWindow(QWidget):
             can_save_a_stop=self._can_save_a_stop,
             session_mode=effective_mode,
         )
+        advice["track_condition"] = snap.track_condition
         self.apply_advice(advice)
 
     def refresh(self) -> None:
