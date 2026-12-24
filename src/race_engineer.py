@@ -1617,7 +1617,8 @@ def main(argv: list[str] | None = None):
     print("====================================================")
     print("  RACE ENGINEER AI - RADAR DE SIMULADORES ACTIVO")
     if args.overlay:
-        print("  MODO UNIFICADO: VOZ + OVERLAY DE NEUMÁTICOS")
+        print("  MODO UNIFICADO: VOZ + OVERLAYS (GOMAS + SETUP + RIVAL/TRAMOS)")
+        print("  MOVER OVERLAYS: Ctrl + Alt + M (desbloquear / bloquear y guardar)")
     if args.llm:
         print(f"  MODO RADIO LLM: Ollama ({args.llm_model})")
     print("====================================================")
@@ -1654,6 +1655,7 @@ def main(argv: list[str] | None = None):
                 monitor=tire_monitor,
                 poll_monitor=False,
                 show_setup_overlay=True,
+                show_rival_overlay=True,
                 session_mode=resolved_mode,
             )
         else:

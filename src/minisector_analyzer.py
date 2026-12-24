@@ -239,6 +239,55 @@ class MiniSectorAnalyzer:
             )
         return records
 
+    @property
+    def current_player_sector_idx(self) -> int | None:
+        return self.player._active.idx if self.player._active is not None else None
+
+    def build_live_records(self) -> list[dict[str, Any]]:
+        """Construye registros en vivo: combina tramos ya cerrados de la vuelta actual con la vuelta anterior."""
+        seg_len = self.track_length_m / self.num_sectors
+        records: list[dict[str, Any]] = []
+        for idx in range(1, self.num_sectors + 1):
+            in_current = idx in self.player.current_lap_segments
+            p_seg = (
+                self.player.current_lap_segments.get(idx)
+                or self.player.last_completed_lap.get(idx)
+            )
+            if p_seg is None:
+                continue
+            b_seg = self.player.best_segments.get(idx)
+            r_seg = (
+                self.rival.current_lap_segments.get(idx)
+                or self.rival.last_completed_lap.get(idx)
+                or self.rival.best_segments.get(idx)
+            )
+
+            delta_pb = round(p_seg["dt_s"] - b_seg["dt_s"], 3) if b_seg is not None else None
+            delta_rival = round(p_seg["dt_s"] - r_seg["dt_s"], 3) if r_seg is not None else None
+            vmin_diff = (
+                round(p_seg["v_min_kmh"] - r_seg["v_min_kmh"], 1)
+                if r_seg is not None
+                else None
+            )
+
+            records.append(
+                {
+                    "minisector_idx": idx,
+                    "dist_start_m": round((idx - 1) * seg_len, 1),
+                    "dist_end_m": round(idx * seg_len, 1),
+                    "player_dt_s": p_seg["dt_s"],
+                    "player_vmin_kmh": p_seg["v_min_kmh"],
+                    "player_vmax_kmh": p_seg["v_max_kmh"],
+                    "rival_dt_s": r_seg["dt_s"] if r_seg is not None else None,
+                    "rival_vmin_kmh": r_seg["v_min_kmh"] if r_seg is not None else None,
+                    "delta_vs_rival_s": delta_rival,
+                    "delta_vs_pb_s": delta_pb,
+                    "vmin_diff_vs_rival_kmh": vmin_diff,
+                    "is_current_lap": in_current,
+                }
+            )
+        return records
+
     def get_summary(self) -> dict[str, Any]:
         """Devuelve resumen con peor tramo contra el rival y contra tu propia PB."""
         records = self.build_lap_records()

@@ -7,6 +7,7 @@ y click-through) y muestra de un vistazo qué ajustar en Electrónica y Aerodin�
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -23,6 +24,11 @@ from PyQt6.QtWidgets import (
 )
 
 from src.fuelcalculator import calculate_recommended_fuel_load
+from src.overlay_layout import (
+    DEFAULT_LAYOUT_PATH,
+    MovableOverlayWindow,
+    OverlayEditController,
+)
 from src.setup_advisor import generate_setup_advice
 from src.tire_monitor import TelemetrySnapshot, TireMonitor
 
@@ -99,8 +105,10 @@ class SetupTile(QFrame):
         self._apply_border(color, alert=(level == "alert"))
 
 
-class SetupOverlayWindow(QWidget):
+class SetupOverlayWindow(MovableOverlayWindow):
     """Ventana overlay compacta con recomendaciones de Setup para Qualy o Carrera."""
+
+    CARD_OBJECT_NAME = "setupOverlayCard"
 
     def __init__(
         self,
@@ -110,9 +118,16 @@ class SetupOverlayWindow(QWidget):
         session_mode: str = "AUTO",
         default_track: str = "Unknown",
         refresh_ms: int = 500,
-        position: tuple[int, int] = (24, 214),
+        position: tuple[int, int] | None = None,
+        layout_path: Path | str = DEFAULT_LAYOUT_PATH,
+        locked: bool = True,
     ):
-        super().__init__()
+        super().__init__(
+            overlay_key="setup",
+            position=position,
+            layout_path=layout_path,
+            locked=locked,
+        )
         self.monitor = monitor
         self.poll_monitor = poll_monitor
         norm_mode = (session_mode or "AUTO").strip().upper()
@@ -126,18 +141,9 @@ class SetupOverlayWindow(QWidget):
         self.last_fuel_summary: dict[str, Any] | None = None
 
         self.setWindowTitle("LMU Setup Advisor Overlay")
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowTransparentForInput
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._build_ui()
-        self.move(position[0], position[1])
+        self.move(self._initial_position[0], self._initial_position[1])
         self.adjustSize()
 
         if self.monitor is not None:
@@ -168,21 +174,15 @@ class SetupOverlayWindow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
 
         card = QFrame()
-        card.setObjectName("setupOverlayCard")
-        card.setStyleSheet(
-            """
-            QFrame#setupOverlayCard {
-                background-color: rgba(13, 17, 23, 212);
-                border: 1px solid rgba(148, 163, 184, 90);
-                border-radius: 10px;
-            }
-            """
-        )
+        card.setObjectName(self.CARD_OBJECT_NAME)
         outer.addWidget(card)
+        drag_hint = self._register_card(card)
 
         root = QVBoxLayout(card)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
+
+        root.addWidget(drag_hint)
 
         # Cabecera: Badge QUALY / CARRERA + Circuito / Perfil Aero
         header = QHBoxLayout()
@@ -448,6 +448,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Muestra el overlay con datos simulados sin necesidad de abrir LMU.",
     )
+    parser.add_argument(
+        "--unlocked",
+        action="store_true",
+        help="Inicia el overlay desbloqueado para poder arrastrarlo de inmediato.",
+    )
     return parser.parse_args(argv)
 
 
@@ -460,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
             monitor=None,
             session_mode=args.mode.upper(),
             default_track=args.track,
+            locked=not args.unlocked,
         )
         demo_advice = generate_setup_advice(
             track_name=args.track,
@@ -471,7 +477,9 @@ def main(argv: list[str] | None = None) -> int:
             session_mode=args.mode.upper(),
         )
         window.apply_advice(demo_advice)
+        controller = OverlayEditController([window])
         window.show()
+        _ = controller
         return int(app.exec())
 
     monitor = TireMonitor()
@@ -480,8 +488,11 @@ def main(argv: list[str] | None = None) -> int:
         poll_monitor=True,
         session_mode=args.mode.upper(),
         default_track=args.track,
+        locked=not args.unlocked,
     )
+    controller = OverlayEditController([window])
     window.show()
+    _ = controller
     try:
         return int(app.exec())
     finally:

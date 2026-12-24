@@ -7,6 +7,7 @@ de LMU_Data) o ejecutarse de forma independiente con `python -m src.tire_overlay
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 
 from PyQt6.QtCore import Qt, QTimer
@@ -21,6 +22,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.overlay_layout import (
+    DEFAULT_LAYOUT_PATH,
+    MovableOverlayWindow,
+    OverlayEditController,
+)
 from src.tire_monitor import (
     WHEEL_NAMES,
     TelemetrySnapshot,
@@ -133,33 +139,34 @@ class WheelTile(QFrame):
         self._apply_border(COLOR_RED if state.overheating else color, overheating=state.overheating)
 
 
-class TireOverlayWindow(QWidget):
-    """Ventana overlay compacta, semitransparente y click-through."""
+class TireOverlayWindow(MovableOverlayWindow):
+    """Ventana overlay compacta, semitransparente, click-through y arrastrable con Ctrl+Alt+M."""
+
+    CARD_OBJECT_NAME = "overlayCard"
 
     def __init__(
         self,
         monitor: TireMonitor,
         poll_monitor: bool = False,
         refresh_ms: int = 250,
-        position: tuple[int, int] = (24, 24),
+        position: tuple[int, int] | None = None,
+        *,
+        layout_path: Path | str = DEFAULT_LAYOUT_PATH,
+        locked: bool = True,
     ):
-        super().__init__()
+        super().__init__(
+            overlay_key="tire",
+            position=position,
+            layout_path=layout_path,
+            locked=locked,
+        )
         self.monitor = monitor
         self.poll_monitor = poll_monitor
 
         self.setWindowTitle("LMU Tire Monitor Overlay")
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowTransparentForInput
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._build_ui()
-        self.move(position[0], position[1])
+        self.move(self._initial_position[0], self._initial_position[1])
         self.adjustSize()
 
         self._timer = QTimer(self)
@@ -171,21 +178,15 @@ class TireOverlayWindow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
 
         card = QFrame()
-        card.setObjectName("overlayCard")
-        card.setStyleSheet(
-            """
-            QFrame#overlayCard {
-                background-color: rgba(13, 17, 23, 212);
-                border: 1px solid rgba(148, 163, 184, 90);
-                border-radius: 10px;
-            }
-            """
-        )
+        card.setObjectName(self.CARD_OBJECT_NAME)
         outer.addWidget(card)
+        drag_hint = self._register_card(card)
 
         root = QVBoxLayout(card)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
+
+        root.addWidget(drag_hint)
 
         # Cabecera: Compuesto activo + vuelta actual
         header = QHBoxLayout()
@@ -301,12 +302,15 @@ def run_overlay_app(
     monitor: TireMonitor | None = None,
     poll_monitor: bool = False,
     refresh_ms: int = 250,
-    position: tuple[int, int] = (24, 24),
+    position: tuple[int, int] | None = None,
     *,
     show_setup_overlay: bool = False,
+    show_rival_overlay: bool = False,
     session_mode: str = "AUTO",
+    layout_path: Path | str = DEFAULT_LAYOUT_PATH,
+    locked: bool = True,
 ) -> int:
-    """Inicia el bucle Qt en el hilo principal con el overlay de neumáticos (y opcionalmente el de setup)."""
+    """Inicia el bucle Qt en el hilo principal con los overlays (neumáticos, setup y rival/mini-sectores)."""
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv)
@@ -319,24 +323,51 @@ def run_overlay_app(
         poll_monitor=should_poll,
         refresh_ms=refresh_ms,
         position=position,
+        layout_path=layout_path,
+        locked=locked,
     )
     window.show()
+    windows: list[MovableOverlayWindow] = [window]
 
     setup_window = None
     if show_setup_overlay:
         from src.setup_overlay import SetupOverlayWindow
 
+        setup_pos = (position[0], position[1] + 190) if position is not None else None
         setup_window = SetupOverlayWindow(
             monitor=active_monitor,
             poll_monitor=False,
             session_mode=session_mode,
-            position=(position[0], position[1] + 190),
+            position=setup_pos,
+            layout_path=layout_path,
+            locked=locked,
         )
         setup_window.show()
+        windows.append(setup_window)
+
+    rival_window = None
+    if show_rival_overlay:
+        from src.rival_overlay import RivalOverlayWindow
+
+        rival_pos = (position[0], position[1] + 410) if position is not None else None
+        rival_window = RivalOverlayWindow(
+            monitor=active_monitor,
+            poll_monitor=False,
+            position=rival_pos,
+            layout_path=layout_path,
+            locked=locked,
+        )
+        rival_window.show()
+        windows.append(rival_window)
+
+    edit_controller = OverlayEditController(windows)
+    _ = edit_controller
 
     try:
         return int(app.exec())
     finally:
+        if rival_window is not None:
+            rival_window.close()
         if setup_window is not None:
             setup_window.close()
         if monitor is None:

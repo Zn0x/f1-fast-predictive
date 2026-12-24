@@ -362,6 +362,8 @@ class TelemetrySnapshot:
     last_lap_had_fcy: bool = False
     last_lap_minisectors: tuple[dict[str, object], ...] = ()
     worst_minisector_vs_rival: dict[str, object] | None = None
+    live_minisectors: tuple[dict[str, object], ...] = ()
+    current_minisector_idx: int | None = None
     rain_intensity: float = 0.0
     dark_cloud: float = 0.0
     track_wetness: float = 0.0
@@ -936,6 +938,8 @@ class TireMonitor:
                     last_lap_had_fcy=self._latest.last_lap_had_fcy,
                     last_lap_minisectors=self._latest.last_lap_minisectors,
                     worst_minisector_vs_rival=self._latest.worst_minisector_vs_rival,
+                    live_minisectors=self._latest.live_minisectors,
+                    current_minisector_idx=self._latest.current_minisector_idx,
                     rain_intensity=self._latest.rain_intensity,
                     dark_cloud=self._latest.dark_cloud,
                     track_wetness=self._latest.track_wetness,
@@ -1555,6 +1559,8 @@ class TireMonitor:
                 last_lap_had_fcy=self._last_lap_had_fcy,
                 last_lap_minisectors=self._last_lap_minisectors,
                 worst_minisector_vs_rival=self._worst_minisector_vs_rival,
+                live_minisectors=tuple(self._minisector_analyzer.build_live_records()),
+                current_minisector_idx=self._minisector_analyzer.current_player_sector_idx,
                 rain_intensity=rain_intensity,
                 dark_cloud=dark_cloud,
                 track_wetness=track_wetness,

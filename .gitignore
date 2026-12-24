@@ -7,5 +7,6 @@ data/exports/
 data/telemetry.db
 data/telemetry.db-wal
 data/telemetry.db-shm
+data/overlay_layout.json
 .env
 .vscode/
